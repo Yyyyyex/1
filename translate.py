@@ -168,11 +168,17 @@ def model_candidates(cfg):
 
 
 class TranslatedText(str):
-    """带实际模型名的译文；仍可当普通字符串使用，气泡据此显示模型。"""
+    """带实际模型名的译文；仍可当普通字符串使用，气泡据此显示模型。
 
-    def __new__(cls, text, model):
+    cached=True 表示直接来自缓存（没有发请求）；requests 是这次实际发出的请求数
+    （长段落按块拆开、模型回退都会让请求数大于 1）。用量统计按这两个值记账。
+    """
+
+    def __new__(cls, text, model, cached=False, requests=1):
         obj = str.__new__(cls, text)
         obj.model = model or ""
+        obj.cached = bool(cached)
+        obj.requests = int(requests)
         return obj
 
 
@@ -238,6 +244,7 @@ class TranslationCache:
         self.capacity = capacity
         self.persist = bool(persist)
         self._items = OrderedDict()
+        self._models = {}
         self._dirty = 0
         self._lock = threading.RLock()
         if self.persist:
@@ -266,18 +273,23 @@ class TranslationCache:
         try:
             with open(self.path, "r", encoding="utf-8") as f:
                 raw = json.load(f)
-        except (OSError, ValueError):
+        except (OSError, ValueError) as e:
+            if os.path.exists(self.path):
+                log.warning("缓存文件 %s 读不出来（%r），已忽略", self.path, e)
             return
         if isinstance(raw, dict):
             for k, v in raw.items():
-                if isinstance(v, str):
+                if isinstance(k, str) and isinstance(v, str) and v:
                     self._items[k] = v
+            while len(self._items) > self.capacity:     # 超出容量的旧条目直接丢掉
+                self._items.popitem(last=False)
 
     def _discard_file(self):
-        try:
-            os.remove(self.path)
-        except OSError:
-            pass
+        for path in (self.path, self.path + ".tmp"):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
 
     def get(self, key):
         with self._lock:
@@ -286,9 +298,17 @@ class TranslationCache:
                 self._items.move_to_end(key)
             return value
 
-    def put(self, key, value):
+    def model_for(self, key, default=""):
+        with self._lock:
+            return self._models.get(key) or default
+
+    def put(self, key, value, model=None):
+        if not value:
+            return                              # 空译文不缓存，下次还会重新请求
         with self._lock:
             self._items[key] = value
+            if model:
+                self._models[key] = str(model)
             self._items.move_to_end(key)
             while len(self._items) > self.capacity:
                 self._items.popitem(last=False)
@@ -305,6 +325,7 @@ class TranslationCache:
         """清空内存缓存；存盘模式下同时删除缓存文件。"""
         with self._lock:
             self._items.clear()
+            self._models.clear()
             self._dirty = 0
         self._discard_file()
 
@@ -315,14 +336,21 @@ class TranslationCache:
             if not self._dirty and os.path.exists(self.path):
                 return
             items = dict(self._items)
+            dirty = self._dirty
             self._dirty = 0
         tmp = self.path + ".tmp"
         try:
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(items, f, ensure_ascii=False)
             os.replace(tmp, self.path)
-        except OSError:
-            pass
+        except OSError as e:
+            log.warning("缓存写入失败：%r", e)
+            with self._lock:
+                self._dirty += dirty         # 写失败：改动留着，下次保存再试
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
 
 
 class Translator:
@@ -402,14 +430,14 @@ class Translator:
                             e.code, url, detail[:300])
                 if e.code in (401, 404) and n < len(urls) - 1:
                     continue
-                raise TranslateError("获取模型列表失败：接口返回 %s：%s"
-                                     % (e.code, detail[:200])) from e
+                raise TranslateError("获取模型列表失败：接口返回 %s：%s%s"
+                                     % (e.code, detail[:200], _http_hint(e.code))) from e
             except urllib.error.URLError as e:
-                raise TranslateError("网络错误：%s" % (e.reason,)) from e
+                raise TranslateError("网络错误：%s" % _net_error_text(e)) from e
             except (socket.timeout, TimeoutError):
-                raise TranslateError("连接超时") from None
+                raise TranslateError("连接超时（可在设置里调大超时时间）") from None
             except OSError as e:
-                raise TranslateError("网络错误：%s" % (e,)) from e
+                raise TranslateError("网络错误：%s" % _net_error_text(e)) from e
             return _model_ids(raw)
         raise TranslateError("获取模型列表失败")
 
@@ -451,29 +479,54 @@ class Translator:
                             e.code, url, body["model"], sorted(headers), len(key), detail[:300])
                 if e.code in (401, 404) and n < len(urls) - 1:
                     continue                    # 可能是地址少了 /v1：换下一个再试
-                hint = "（检查 API Key 和自定义请求头；中转站的密钥也可能已失效）" \
-                    if e.code == 401 else ""
-                err = TranslateError("接口返回 %s：%s%s" % (e.code, detail[:200], hint))
+                err = TranslateError("接口返回 %s：%s%s"
+                                     % (e.code, detail[:200], _http_hint(e.code)))
                 err.http_status = e.code
                 raise err from e
             except urllib.error.URLError as e:
-                raise TranslateError("网络错误：%s" % (e.reason,)) from e
+                raise TranslateError("网络错误：%s" % _net_error_text(e)) from e
             except (socket.timeout, TimeoutError):
-                raise TranslateError("连接超时") from None
+                raise TranslateError("连接超时（可在设置里调大超时时间）") from None
             except OSError as e:
-                raise TranslateError("网络错误：%s" % (e,)) from e
+                raise TranslateError("网络错误：%s" % _net_error_text(e)) from e
         raise TranslateError("接口请求失败")
 
     # ------------------------------------------------------------ 翻译 ----
+    @staticmethod
+    def _read_all(resp, cancel=None):
+        """读完整响应体；分块读取，让取消信号能在读取过程中生效。
+
+        不支持分块读取的替身（测试里的假响应）自动退回一次性读取。
+        """
+        if cancel is None:
+            return resp.read()
+        parts = []
+        while True:
+            if cancel.is_set():
+                raise Cancelled()
+            try:
+                block = resp.read(65536)
+            except TypeError:
+                return resp.read()
+            if not block:
+                break
+            parts.append(block)
+        return b"".join(parts)
+
     def _complete(self, messages, on_delta=None, cancel=None, model=None):
         """发一次请求，返回完整文本。流式没有内容时改用非流式再要一次。"""
+        if cancel is not None and cancel.is_set():
+            raise Cancelled()                 # 还没发请求就取消了
         use_stream = bool(self.settings.data.get("stream", True))
         resp = self._open(messages, stream=use_stream, model=model)
+        if cancel is not None and cancel.is_set():
+            resp.close()                      # 连上了但已经不需要了
+            raise Cancelled()
         with resp:
             if use_stream and "text/event-stream" in (resp.headers.get("Content-Type") or ""):
                 piece = "".join(self._iter_sse(resp, on_delta, cancel))
             else:                       # 服务端没按流式返回：当作普通 JSON
-                piece = _message_content(resp.read())
+                piece = _message_content(self._read_all(resp, cancel))
                 if on_delta:
                     on_delta(piece)
         if use_stream and not piece.strip():
@@ -483,7 +536,7 @@ class Translator:
             log.info("流式没有返回内容，改用非流式重试")
             resp = self._open(messages, stream=False, model=model)
             with resp:
-                piece = _message_content(resp.read())
+                piece = _message_content(self._read_all(resp, cancel))
             if on_delta:
                 on_delta(piece)
         return piece
@@ -496,12 +549,15 @@ class Translator:
         cache_target = target if source == "自动识别" else "%s→%s" % (source, target)
         cache_model = "engine:" + provider
         key = self.cache.make_key(text, cache_model, cache_target)
+        if cancel is not None and cancel.is_set():
+            raise Cancelled()
         if not force:
             cached = self.cache.get(key)
             if cached is not None:
                 if on_delta:
                     on_delta(cached)
-                return TranslatedText(cached, PROVIDER_NAMES.get(provider, provider))
+                return TranslatedText(cached, PROVIDER_NAMES.get(provider, provider),
+                                      cached=True, requests=0)
         parts = split_text(text)
         out = []
         for i, part in enumerate(parts):
@@ -510,6 +566,8 @@ class Translator:
             if i and on_delta:
                 on_delta("\n")
             piece = self._web_request(provider, cfg, part)
+            if cancel is not None and cancel.is_set():
+                raise Cancelled()
             if on_delta:
                 on_delta(piece)
             out.append(piece)
@@ -517,7 +575,8 @@ class Translator:
         if not full:
             raise TranslateError("接口没有返回译文")
         self.cache.put(key, full)
-        return TranslatedText(full, PROVIDER_NAMES.get(provider, provider))
+        return TranslatedText(full, PROVIDER_NAMES.get(provider, provider),
+                              cached=False, requests=len(parts))
 
     def _web_request(self, provider, cfg, text):
         """向 DeepL / Google 翻译发一次请求，返回译文文本。"""
@@ -582,16 +641,16 @@ class Translator:
         except urllib.error.HTTPError as e:
             detail = _redact(_http_error_text(e), secrets)
             log.warning("%s 请求失败：%s → %s", name, e.code, detail[:300])
-            hint = "（检查 API Key）" if e.code in (401, 403) else ""
-            err = TranslateError("%s 接口返回 %s：%s%s" % (name, e.code, detail[:200], hint))
+            err = TranslateError("%s 接口返回 %s：%s%s"
+                                 % (name, e.code, detail[:200], _http_hint(e.code)))
             err.http_status = e.code
             raise err from e
         except urllib.error.URLError as e:
-            raise TranslateError("网络错误：%s" % (e.reason,)) from e
+            raise TranslateError("网络错误：%s" % _net_error_text(e)) from e
         except (socket.timeout, TimeoutError):
-            raise TranslateError("连接超时") from None
+            raise TranslateError("连接超时（可在设置里调大超时时间）") from None
         except OSError as e:
-            raise TranslateError("网络错误：%s" % (e,)) from e
+            raise TranslateError("网络错误：%s" % _net_error_text(e)) from e
 
     def translate(self, text, on_delta=None, cancel=None, force=False, prefer_model=None):
         """翻译一段文字。多选模型时按列表顺序尝试，失败自动换下一个。
@@ -599,6 +658,10 @@ class Translator:
         force=True  跳过缓存读取（气泡上的「重试」用）。
         prefer_model 指定优先使用的模型（气泡上的「换模型」用）。
         """
+        if text == "":
+            return TranslatedText("", "", cached=True, requests=0)
+        if cancel is not None and cancel.is_set():
+            raise Cancelled()                     # 还没开始就取消了
         cfg = self.settings.data
         provider = provider_of(cfg)
         if provider in ("deepl", "google"):
@@ -609,17 +672,20 @@ class Translator:
         fp = prompt_fingerprint(cfg)
         if fp:                               # 风格/术语/额外要求变了，不能复用旧缓存
             cache_target += "\x00p" + fp
+        cache_target = provider + "\x00" + cache_target   # 同名模型换服务商/换本地引擎不串缓存
         prompt = system_prompt(cfg)
         models = model_candidates(cfg)
         if prefer_model:
             models = [prefer_model] + [m for m in models if m != prefer_model]
         if not force:
             for model in models:             # 先看任一已选模型是否已有缓存
-                cached = self.cache.get(self.cache.make_key(text, model, cache_target))
+                key = self.cache.make_key(text, model, cache_target)
+                cached = self.cache.get(key)
                 if cached is not None:
                     if on_delta:
                         on_delta(cached)
-                    return TranslatedText(cached, model)
+                    return TranslatedText(cached, self.cache.model_for(key, model), cached=True, requests=0)
+        calls = 0                           # 实际发出的请求数（含失败的模型和分块）
         for idx, model in enumerate(models):
             if cancel is not None and cancel.is_set():
                 raise Cancelled()
@@ -646,12 +712,13 @@ class Translator:
                         {"role": "system", "content": prompt},
                         {"role": "user", "content": part},
                     ]
+                    calls += 1
                     out.append(self._complete(messages, emit, cancel, model=model))
                 full = "\n".join(out).strip()
                 if not full:
                     raise TranslateError("接口没有返回译文")
-                self.cache.put(key, full)
-                return TranslatedText(full, model)
+                self.cache.put(key, str(full), model=model)
+                return TranslatedText(full, model, cached=False, requests=max(1, calls))
             except Cancelled:
                 raise
             except TranslateError as e:
@@ -663,6 +730,8 @@ class Translator:
 
     def explain_word(self, word, sentence=None, on_delta=None, cancel=None):
         """解释一个单词：音标、词性、释义、在句子里的意思、常见搭配。"""
+        if cancel is not None and cancel.is_set():
+            raise Cancelled()
         cfg = self.settings.data
         provider = provider_of(cfg)
         if provider in ("deepl", "google"):
@@ -672,14 +741,15 @@ class Translator:
 
         def cache_key(m):
             return self.cache.make_key(
-                "word\x00" + word.lower() + "\x00" + (sentence or ""), m, "")
+                "word\x00" + word.lower() + "\x00" + (sentence or ""), m, provider)
 
         for model in models:
             cached = self.cache.get(cache_key(model))
             if cached is not None:
                 if on_delta:
                     on_delta(cached)
-                return cached
+                return TranslatedText(cached, self.cache.model_for(key, model), cached=True, requests=0)
+        calls = 0
         for idx, model in enumerate(models):
             if cancel is not None and cancel.is_set():
                 raise Cancelled()
@@ -700,11 +770,12 @@ class Translator:
             messages = [{"role": "system", "content": WORD_PROMPT},
                         {"role": "user", "content": content}]
             try:
+                calls += 1
                 full = self._complete(messages, emit, cancel, model=model).strip()
                 if not full:
                     raise TranslateError("接口没有返回解释")
-                self.cache.put(key, full)
-                return full
+                self.cache.put(key, str(full), model=model)
+                return TranslatedText(full, model, cached=False, requests=max(1, calls))
             except Cancelled:
                 raise
             except TranslateError as e:
@@ -840,24 +911,71 @@ def _message_content(data):
 def _redact(text, secrets):
     """把报错信息里可能回显的密钥换成 ***（日志和气泡里都不该出现密钥）。"""
     for s in secrets:
-        if s:
-            text = text.replace(s, "***")
+        if not s:
+            continue
+        for form in (s, urllib.parse.quote(s, safe=""), urllib.parse.quote_plus(s)):
+            if form:
+                text = text.replace(form, "***")
     return text
+
+
+def _net_error_text(err):
+    """把 urllib/socket 的底层异常翻译成能看懂的提示。"""
+    reason = getattr(err, "reason", err)
+    if isinstance(reason, socket.gaierror):
+        return "无法解析服务器地址（检查网络、接口地址或代理）"
+    if isinstance(reason, (socket.timeout, TimeoutError)):
+        return "连接超时（可在设置里调大超时时间）"
+    text = str(reason) or str(err) or "未知网络错误"
+    low = text.lower()
+    if "certificate" in low or "ssl" in low:
+        return "证书校验失败（检查代理、证书或系统时间）：%s" % text
+    if "refused" in low:
+        return "连接被拒绝（检查接口地址或代理）：%s" % text
+    if "proxy" in low:
+        return "代理连接失败（检查设置里的代理地址）：%s" % text
+    if "reset by peer" in low or "connection reset" in low:
+        return "连接被对方重置（网络不稳或被中间设备拦截）：%s" % text
+    return text
+
+
+def _http_hint(code):
+    """常见 HTTP 状态码的补充说明。"""
+    if code == 401:
+        return "（检查 API Key 和自定义请求头；中转站的密钥也可能已失效）"
+    if code == 402:
+        return "（账户余额不足）"
+    if code == 403:
+        return "（接口拒绝访问：检查 API Key、额度或服务商权限）"
+    if code == 404:
+        return "（接口地址或模型名不对）"
+    if code == 408:
+        return "（服务端等待超时，稍后再试）"
+    if code == 429:
+        return "（请求太频繁或额度用尽，稍后再试）"
+    if code >= 500:
+        return "（服务端出错，稍后再试）"
+    return ""
 
 
 def _http_error_text(err):
     try:
         raw = err.read().decode("utf-8", "replace")
     except Exception:
-        return err.reason or ""
+        return str(err.reason or "")
     try:
         obj = json.loads(raw)
         msg = obj.get("error", {})
         if isinstance(msg, dict):
-            return msg.get("message") or raw[:200]
-        return str(msg)[:200]
+            text = msg.get("message") or msg.get("msg") or ""
+        else:
+            text = str(msg)
+        if text:
+            return str(text)[:200]
     except ValueError:
-        return raw[:200] or (err.reason or "")
+        pass
+    text = " ".join(re.sub(r"<[^>]+>", " ", raw).split())   # 网关返回的 HTML 错误页：只留文字
+    return text[:200] or str(err.reason or "")
 
 
 def mock_translate(text, on_delta=None, cancel=None):
@@ -887,3 +1005,4 @@ def mock_explain_word(word, sentence=None, on_delta=None, cancel=None):
             on_delta(ch)
         time.sleep(0.01)
     return text
+

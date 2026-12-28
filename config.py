@@ -70,6 +70,7 @@ DEFAULTS = {
 _KEY_PREFIX = "dpapi:"
 _ENTROPY = b"TransBubble.api_key.v1"
 _SECRET_FIELDS = ("api_key", "custom_headers")   # 这两项加密保存（里面可能有密钥）
+_SECRET_LABELS = {"api_key": "API Key", "custom_headers": "自定义请求头"}
 
 
 def clean_text(value, limit=2000):
@@ -171,6 +172,8 @@ class Settings:
         self.data = {k: (list(v) if isinstance(v, list) else v)
                      for k, v in DEFAULTS.items()}
         self.key_error = ""          # API Key 解密失败时的提示
+        self.secret_error = ""       # 密钥加密保存失败时的提示（只在本次运行里有效）
+        self.plaintext_secrets = set()   # 磁盘上仍是明文的密钥字段（旧版本或手工编辑留下）
         self.load()
 
     # ------------------------------------------------------------ 读写 ----
@@ -210,12 +213,17 @@ class Settings:
             elif isinstance(v, str):
                 self.data[k] = v
         self.key_error = False
+        self.plaintext_secrets = set()
         for k in _SECRET_FIELDS:
             raw_value = raw.get(k, "")
             self.data[k] = self._decode_key(raw_value)
-            if (isinstance(raw_value, str) and raw_value.startswith(_KEY_PREFIX)
-                    and not self.data[k]):
-                self.key_error = True
+            if not isinstance(raw_value, str) or not raw_value:
+                continue
+            if raw_value.startswith(_KEY_PREFIX):
+                if not self.data[k]:
+                    self.key_error = True
+            elif self.data[k]:
+                self.plaintext_secrets.add(k)      # 明文密钥：下次保存时重新加密
         self.data["hover_delay_ms"] = min(2000, max(100, self.data["hover_delay_ms"]))
         self.data["font_size"] = min(24, max(9, self.data["font_size"]))
         self.data["min_words"] = min(20, max(1, self.data["min_words"]))
@@ -250,22 +258,48 @@ class Settings:
 
     def save(self):
         out = dict(self.data)
+        stored = self._stored_secrets()
+        self.secret_error = ""
         for k in _SECRET_FIELDS:
-            out[k] = self._encode_key(self.data.get(k, ""))
+            encoded = self._encode_key(self.data.get(k, ""))
+            if encoded is None:
+                # DPAPI 加密失败：绝不把明文写进磁盘。保留磁盘上原有的密文（没有就留空），
+                # 新值只在本次运行的内存里有效，界面会提示需要重新填写。
+                label = _SECRET_LABELS.get(k, k)
+                self.secret_error = (self.secret_error + "；" if self.secret_error else "") + \
+                    "%s 无法加密保存，本次只在内存里有效（重启后要重新填写）" % label
+                out[k] = stored.get(k, "")
+            else:
+                out[k] = encoded
+        self.plaintext_secrets = {k for k in _SECRET_FIELDS
+                                  if isinstance(out.get(k), str) and out[k]
+                                  and not out[k].startswith(_KEY_PREFIX)}
         tmp = self.path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(out, f, ensure_ascii=False, indent=2)
         os.replace(tmp, self.path)
 
+    def _stored_secrets(self):
+        """磁盘上现有的密钥字段（加密失败时保留原值，避免把还能用的密钥弄丢）。"""
+        try:
+            with open(self.path, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(raw, dict):
+            return {}
+        return {k: raw[k] for k in _SECRET_FIELDS if isinstance(raw.get(k), str)}
+
     @staticmethod
     def _encode_key(key):
+        """加密后的字符串；加密失败返回 None——调用方不得把明文写进磁盘。"""
         if not key:
             return ""
         try:
             blob = dpapi_protect(key.encode("utf-8"))
             return _KEY_PREFIX + base64.b64encode(blob).decode("ascii")
         except Exception:
-            return key                    # 加密失败时退回明文，至少不丢数据
+            return None
 
     @staticmethod
     def _decode_key(value):
@@ -314,7 +348,7 @@ class Settings:
         other = Settings(path)
         self.data = other.data
         self.key_error = other.key_error
-        self.save()
+        self.save()          # 重新加密一遍；导入文件里的明文密钥不会留在磁盘上
 
     # ------------------------------------------------------------ 档案 ----
     def profiles_dir(self):

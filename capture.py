@@ -866,8 +866,17 @@ class OcrReader:
             raise RuntimeError("系统没有可用的 OCR 识别包")
 
         name, engine = first
-        current = list(self._recognize(engine, image))
-        best = self._pick_best(best, name, engine, current)
+        try:
+            current = list(self._recognize(engine, image))
+        except Exception as e:
+            # 单个语言包识别失败不该让整次取词失败：固定包没有别的候选，直接报错；
+            # 自动模式继续让其余语言包并发识别，全部失败时下面会统一报错。
+            log.warning("OCR 语言包 %s 识别失败：%r", name, e)
+            if not auto:
+                raise RuntimeError("OCR 识别失败（%s）：%r" % (name, e)) from e
+            current = []
+        if current:
+            best = self._pick_best(best, name, engine, current)
         if not auto:
             return self._finish(best)
 
@@ -1179,18 +1188,21 @@ class CaptureService:
         self._overlay = overlay
         self._accept = accept          # accept(para) -> 这段是否值得翻译；不满足就继续走 OCR
         self._ocr_generation = 0
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._event = threading.Event()
         self._pending = None
         self._busy = False
         self._busy_since = 0.0
         self._generation = 0
         self._stop = False
+        self._threads = []
         self._spawn()
 
     def request(self, seq, x, y):
         """请求取词。上一任务还没做完时返回 False（跳过这一次）。"""
         with self._lock:
+            if self._stop:                      # 已经停止：不再接新任务
+                return False
             if self._busy:
                 if time.monotonic() - self._busy_since < STUCK_SECONDS:
                     return False
@@ -1206,13 +1218,21 @@ class CaptureService:
         self._ocr_generation += 1
 
     def stop(self):
+        """停止取词线程。线程多数时间在等事件，立刻就能退出；卡在识别里就交给调用方的看门狗。"""
         with self._lock:
             self._stop = True
+            threads = [t for t in self._threads if t is not threading.current_thread()]
         self._event.set()
+        for t in threads:
+            t.join(0.2)
 
     def _spawn(self):
         gen = self._generation
-        threading.Thread(target=self._run, args=(gen,), daemon=True, name="capture").start()
+        thread = threading.Thread(target=self._run, args=(gen,), daemon=True, name="capture")
+        with self._lock:                        # 可重入锁：request() 里也持有它
+            self._threads = [t for t in self._threads if t.is_alive()]
+            self._threads.append(thread)
+        thread.start()
 
     def _run(self, gen):
         uia = None
@@ -1272,4 +1292,7 @@ class CaptureService:
             finally:
                 with self._lock:
                     self._busy = False
+            with self._lock:
+                if self._stop:                  # 退出过程中：结果没人处理，直接丢弃
+                    return
             self._out.put(("capture", seq, result))

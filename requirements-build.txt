@@ -1,0 +1,5 @@
+# 打包 EXE 需要的依赖（只在构建时用，运行时不需要）
+# 安装：python -m pip install -r requirements.txt -r requirements-build.txt
+# 然后：powershell -ExecutionPolicy Bypass -File build.ps1
+
+pyinstaller>=6.0,<7         # 验证过 6.22.3；7.x 的 spec/钩子行为可能变，先锁在 6.x

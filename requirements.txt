@@ -1,6 +1,14 @@
-# 运行时必需
-pillow>=10.0
-comtypes>=1.4
-winsdk>=1.0.0b10
-# 打包 EXE 时需要
-pyinstaller>=6.0
+# 运行时依赖（随行翻译气泡 v1.5.0，Python 3.12 实测）
+# 安装：python -m pip install -r requirements.txt
+#
+# 上界说明：这些库都在用着的版本上验证过；大版本升级可能改 API（comtypes 2.x、winsdk 2.x
+# 都还没发布，Pillow 14 也没发布），所以先给出上界，等实测通过再放开。
+
+# 气泡/按钮/截图的图像处理（Image、ImageDraw、ImageGrab）
+pillow>=10.0,<14            # 验证过 13.0.0
+
+# UIA 取词（comtypes 生成的 COM 接口）
+comtypes>=1.4,<2            # 验证过 1.5.1
+
+# Windows 自带 OCR（WinRT：OcrEngine / SoftwareBitmap / 语言标记）
+winsdk>=1.0.0b10,<2         # 验证过 1.0.0b10（一直是预发布版，接口按 b10 写）

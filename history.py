@@ -8,9 +8,12 @@
 """
 import csv
 import json
+import logging
 import os
 import threading
 import time
+
+log = logging.getLogger("transbubble")
 
 HISTORY_LIMIT = 500
 VOCAB_LIMIT = 1000
@@ -31,17 +34,41 @@ def _atomic_write(path, obj):
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(obj, f, ensure_ascii=False, indent=1)
         os.replace(tmp, path)
+    except OSError as e:
+        log.warning("写入 %s 失败：%r", path, e)     # 之前是静默吞掉，数据丢了也没人知道
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+def _quarantine(path, reason):
+    """文件在但读不出来/格式不对：改名留一份备份，免得下一次写入把数据冲掉。"""
+    if not os.path.exists(path):
+        return
+    backup = "%s.corrupt-%s" % (path, time.strftime("%Y%m%d-%H%M%S"))
+    try:
+        os.replace(path, backup)
+        log.warning("%s 读不出来（%s），已备份为 %s", path, reason, backup)
     except OSError:
-        pass
+        log.warning("%s 读不出来（%s）", path, reason)
 
 
 def _read_json(path, default):
     try:
         with open(path, "r", encoding="utf-8") as f:
             obj = json.load(f)
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return default
-    return obj if isinstance(obj, type(default)) else default
+    except (OSError, ValueError) as e:
+        _quarantine(path, repr(e))
+        return default
+    if isinstance(obj, type(default)):
+        return obj
+    if isinstance(obj, dict) and isinstance(default, list) and isinstance(obj.get("entries"), list):
+        return obj["entries"]              # 兼容 {"entries": [...]} 形状
+    _quarantine(path, "内容格式不对（%s）" % type(obj).__name__)
+    return default
 
 
 def _flat(text, limit=100000):
@@ -206,9 +233,11 @@ class UsageStats:
         self.keep_days = int(keep_days)
         self._lock = threading.RLock()
         raw = _read_json(path, {})
-        self.data = raw if isinstance(raw, dict) and "days" in raw else {"days": {}}
-        if not isinstance(self.data.get("days"), dict):
-            self.data["days"] = {}
+        if not (isinstance(raw, dict) and isinstance(raw.get("days"), dict)):
+            if raw not in ({}, None):
+                _quarantine(path, "缺少 days 字段")      # 不是本程序写出来的用量文件
+            raw = {"days": {}}
+        self.data = raw
 
     def _bucket(self, day=None):
         days = self.data["days"]
@@ -225,11 +254,18 @@ class UsageStats:
         return b
 
     def add(self, chars_in=0, chars_out=0, requests=0):
+        """累加今日用量。
+
+        允许传负数：请求发出时先预扣，取消、失败或命中缓存时退回；各项不会小于 0。
+        """
         with self._lock:
             b = self._bucket()
-            b["requests"] += int(requests)
-            b["chars_in"] += int(chars_in)
-            b["chars_out"] += int(chars_out)
+            for key, delta in (("requests", requests), ("chars_in", chars_in),
+                               ("chars_out", chars_out)):
+                try:
+                    b[key] = max(0, b[key] + int(delta))
+                except (TypeError, ValueError):
+                    pass
             self._prune()
             _atomic_write(self.path, self.data)
             return dict(b)

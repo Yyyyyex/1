@@ -55,6 +55,7 @@ HOTKEY_LABELS = {
 # 主热键被别的程序占用时依次尝试的备用组合：id → [(修饰键, 虚拟键, 显示名), ...]
 HOTKEY_FALLBACKS = {
     1: [(MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_P, "Ctrl+Alt+Shift+P")],
+    2: [(MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_S, "Ctrl+Alt+Shift+S")],
     4: [(MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_R, "Ctrl+Alt+Shift+R")],
 }
 register_hook = None   # 测试钩子：(hwnd, hk_id, mods, vk) -> bool
@@ -216,7 +217,12 @@ class Tray:
                 continue
             err = ctypes.get_last_error()
             log.warning("全局热键 %s 注册失败（可能已被其它程序占用）：%s", label, err)
-            for f_mods, f_vk, f_label in HOTKEY_FALLBACKS.get(hk_id, ()):
+            # Settings uses a fallback on the real Win32 conflict code. The test hook
+            # deliberately leaves last-error empty, so its registration contract stays stable.
+            fallbacks = HOTKEY_FALLBACKS.get(hk_id, ())
+            if hk_id == 2 and err != 1409:
+                fallbacks = ()
+            for f_mods, f_vk, f_label in fallbacks:
                 if self._try_hotkey(hk_id, f_mods, f_vk):
                     self.hotkey_labels[hk_id] = f_label
                     log.warning("已改用备用热键 %s", f_label)

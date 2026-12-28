@@ -28,9 +28,11 @@
 ## 安装与启动
 
 ```powershell
-pip install -r requirements.txt
+pip install -r requirements.txt          # 运行时依赖（pillow / comtypes / winsdk）
 python trans_bubble.py
 ```
+
+要打包或跑测试：`pip install -r requirements-dev.txt`（= 运行时 + 打包依赖）。测试只用标准库 `unittest`，不需要 pytest。
 
 第一次启动会先弹出主页：确认「原文语言（要翻译什么语言）」（默认「自动识别」）和「译文语言（翻译成什么语言）」（默认「简体中文」），点「开始使用」后才进入托盘常驻翻译；在主页点「退出程序」或右上角关闭会直接退出。之后想改语言，右键托盘图标 →「主页（翻译语言）…」，或托盘「设置…」里的「原文语言 / 译文语言」。
 
@@ -146,16 +148,20 @@ User-Agent: MyClient/1.0
 | `config.py` | 配置读写、API Key 加密、排除列表/风格/术语表字段的规范化 |
 | `winapi.py` | Win32 封装：鼠标、显示器、鼠标穿透的分层窗口、开机自启、剪贴板读写、模拟 Ctrl+C、前台窗口信息、截屏指纹（截屏失败返回空指纹） |
 | `make_icon.py` / `bubble.ico` | 生成/托盘图标 |
-| `build.ps1` | 一键打包 EXE |
-| `tests/` | 单元测试（语言库、文字判断、日韩文整理、多模型选择与回退、启动主页与自定义请求头模板、全局热键、复制与全文、剪贴板/选中翻译、风格与术语、排除列表与隐私提示）和自测页面、本地假接口、测试配置 |
+| `build.ps1` / `TransBubble.spec` | 一键打包 EXE（检查解释器/依赖/运行中的实例 → 生成图标 → 按 spec 打包 → 打印大小与 sha256 → 跑 `--selftest`）；`-Clean`、`-SkipSelftest`、`-Python <路径>` |
+| `requirements.txt` / `requirements-build.txt` / `requirements-dev.txt` | 运行时 / 打包 / 开发依赖（带版本上界） |
+| `tests/` | 单元测试（语言库、文字判断、日韩文整理、多模型选择与回退、启动主页与自定义请求头模板、全局热键、复制与全文、剪贴板/选中翻译、风格与术语、排除列表与隐私提示、密钥加密、线程取消与退出、用量统计与限额、缓存/历史/错误提示、异常网络/OCR/剪贴板/热键、真实 Win32/Tk/DPAPI 集成测试）和自测页面、本地假接口、测试配置 |
 
 ## 打包成 EXE
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File build.ps1
+pip install -r requirements.txt -r requirements-build.txt
+powershell -ExecutionPolicy Bypass -File build.ps1            # 可加 -Clean / -SkipSelftest / -Python <路径>
 ```
 
 得到 `dist\TransBubble.exe`（单文件，双击即可运行）。设置、缓存、日志都放在 EXE 同目录。
+脚本会先确认没有正在运行的 `TransBubble`（EXE 被占用时写不进去），按 `TransBubble.spec` 打包，
+打印 EXE 大小与 sha256，最后跑一遍 `--selftest`（失败以非零码退出）。任何一步失败都会以非零码退出。
 
 ## 不联网也能试
 

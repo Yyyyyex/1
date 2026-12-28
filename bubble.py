@@ -10,10 +10,10 @@ import winapi
 
 log = logging.getLogger("transbubble")
 
-MINT = (47, 191, 159)
-INK = (31, 35, 40)
-GRAY = (87, 96, 106)
-LIGHT = (208, 215, 222)
+MINT = (88, 101, 242)             # 主强调色，和主页保持一致
+INK = (31, 38, 51)
+GRAY = (102, 112, 133)
+LIGHT = (228, 231, 240)
 RED = (207, 34, 46)
 
 MAX_CARD_W = 430          # 段落气泡默认最大宽度（96 dpi 下的像素）
@@ -42,12 +42,14 @@ THEMES = {
         "card": (255, 255, 255, 253), "border": LIGHT, "text": INK, "muted": GRAY,
         "line": LIGHT, "error": RED,
         "btn_fill": (246, 248, 250, 255), "btn_outline": LIGHT, "btn_text": GRAY,
+        "source_fill": (248, 250, 252, 255), "translation_fill": (244, 245, 255, 255),
     },
     "dark": {
         "card": (32, 36, 42, 253), "border": (62, 70, 80), "text": (228, 232, 237),
         "muted": (160, 170, 180), "line": (62, 70, 80), "error": (248, 113, 113),
         "btn_fill": (48, 54, 62, 255), "btn_outline": (80, 88, 98),
         "btn_text": (200, 208, 216),
+        "source_fill": (39, 45, 54, 255), "translation_fill": (43, 50, 83, 255),
     },
 }
 APPEARANCE = {"theme": "light", "font_family": "微软雅黑", "width": MAX_CARD_W, "side": "auto"}
@@ -391,12 +393,24 @@ def render_card(text, original, status, error, font_px, max_h, dpi, theme=None, 
            fill=(colors["error"] if error else colors["muted"]) + (255,))
     btn_y = y + small_h + round(4 * s)
     y = btn_y + btn_h + gap
+    content_right = margin + width - pad
+    if o_lines:
+        d.rounded_rectangle((x0 - round(6 * s), y - round(5 * s),
+                             content_right + round(6 * s),
+                             y + len(o_lines) * small_h + round(5 * s)),
+                            radius=round(7 * s), fill=colors["source_fill"])
     for ln in o_lines:
         d.text((x0, y), ln, font=f_small, fill=colors["muted"] + (255,))
         y += small_h
     if o_lines:
         d.line((x0, y, margin + width - pad, y), fill=colors["line"] + (255,))
         y += 1 + gap
+    if t_lines:
+        d.rounded_rectangle((x0 - round(6 * s), y - round(5 * s),
+                             content_right + round(6 * s),
+                             y + len(t_lines) * line_h + round(5 * s)),
+                            radius=round(7 * s),
+                            fill=(colors["source_fill"] if error else colors["translation_fill"]))
     for ln in t_lines:
         d.text((x0, y), ln, font=f_main, fill=colors["text"] + (255,))
         y += line_h

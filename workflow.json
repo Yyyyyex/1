@@ -1,0 +1,1 @@
+{"name":"abc-engineering-loop","version":"1.0","agents":{"A":"feedback_aggregator","B":"engineering_lead","C":"test_and_acceptance"},"control":{"max_iterations":3,"require_user_selection":true},"transitions":{"feedback_ready":"A","issues_selected":"B","tasks_ready":"C","test_failed":"B","test_passed":"A"}}

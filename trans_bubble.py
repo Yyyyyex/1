@@ -30,6 +30,16 @@ PROBE_GAP = 0.4        # 鼠标不动时，至少隔这么久才重新取词（�
 HOLD_GAP = 0.10        # 按住按键扫过时，两次取词的最小间隔
 LEAVE_GRACE = 0.15     # 鼠标离开段落后多久收起气泡
 RENDER_GAP_MS = 50     # 流式输出时，气泡最快多久重画一次
+LIMIT_TEXT = "今日翻译用量已达上限（可在设置里调整）"
+
+
+def _hard_exit():
+    """看门狗：正常退出流程卡住时强制结束进程（先把日志刷盘）。"""
+    try:
+        logging.shutdown()
+    except Exception:
+        pass
+    os._exit(0)
 
 
 def resource_path(name):
@@ -101,6 +111,12 @@ class App:
         self.cancel = None
         self._render_pending = False
         self._last_bubble_check = 0.0
+        self._closing = False             # 正在退出：不再收事件、不再起线程
+        self._workers = []                # 后台线程（翻译/单词/框选/剪贴板/监视），退出时统一取消并等待
+        self._workers_lock = threading.Lock()
+        self._watch_thread = None
+        self._charge = None               # 当前翻译已预扣的用量 (ts, (chars_in, requests))
+        self._wcharge = None              # 当前单词解释已预扣的用量 (ts, (chars_in, requests))
         # 单词解释（小圆点开启时）
         self.word = None
         self.word_sentence = None
@@ -175,7 +191,7 @@ class App:
             return
         self._backend_started = True
         self.tray.start()
-        threading.Thread(target=self._watch, daemon=True, name="watch").start()
+        self._watch_thread = self._spawn(self._watch, name="watch")
         self._update_tip()
         self._notify_hotkey_fallback()
         if show_first_run and not self._configured() and not self.mock:
@@ -221,9 +237,54 @@ class App:
         else:
             self.tray.balloon("随行翻译气泡已在运行", "鼠标停在英文段落上即可翻译。右键托盘图标可以设置。")
 
+    # ------------------------------------------------------------ 线程 ----
+    def _spawn(self, target, args=(), name="worker"):
+        """起一个后台线程并登记；退出时统一取消、等待。正在退出就不再起。"""
+        if getattr(self, "_closing", False):
+            return None
+        holder = {}
+
+        def run():
+            try:
+                target(*args)
+            finally:
+                with self._workers_lock:
+                    if holder["thread"] in self._workers:
+                        self._workers.remove(holder["thread"])
+
+        thread = threading.Thread(target=run, daemon=True, name=name)
+        holder["thread"] = thread
+        with self._workers_lock:
+            self._workers.append(thread)
+        thread.start()
+        return thread
+
+    def _post(self, event):
+        """往主循环丢事件；正在退出（主循环已经没了）就不再丢。"""
+        if not getattr(self, "_closing", False):
+            self.events.put(event)
+
+    def _join_workers(self, timeout=0.5):
+        """等后台线程收尾（总时长有上限，卡住的交给看门狗）。"""
+        deadline = time.monotonic() + timeout
+        with self._workers_lock:
+            threads = list(self._workers)
+        for thread in threads:
+            if thread is threading.current_thread():
+                continue
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            thread.join(left)
+
     def quit(self):
+        if getattr(self, "_closing", False):
+            return                          # 托盘和主页都可能触发退出：只执行一次
+        self._closing = True
         self._stop.set()
-        watchdog = threading.Timer(3.0, lambda: os._exit(0))   # 保险：哪里卡住都一定退出
+        self._cancel_translation()          # 正在进行的翻译/单词解释立刻取消（并退回预扣的用量）
+        self._cancel_word()
+        watchdog = threading.Timer(3.0, _hard_exit)   # 保险：哪里卡住都一定退出
         watchdog.daemon = True
         watchdog.start()
         for step in (self.capture.stop, self.tray.stop, self.cache.save):
@@ -231,6 +292,7 @@ class App:
                 step()
             except Exception:
                 LOG.exception("退出时出错")
+        self._join_workers(0.5)              # 线程都停手后再销毁窗口，避免对着已销毁的 HWND 画图
         try:
             self.bubble.destroy()
             self.root.destroy()
@@ -270,6 +332,8 @@ class App:
             self._on_done(event[1], event[2])
         elif kind == "error":
             self._on_error(event[1], event[2])
+        elif kind == "cancelled":
+            self._on_cancelled(event[1])
         elif kind == "hide":
             self._on_hide(clear=event[1])
         elif kind == "reshow":
@@ -280,6 +344,8 @@ class App:
             self._on_wdone(event[1], event[2])
         elif kind == "werror":
             self._on_werror(event[1], event[2])
+        elif kind == "wcancelled":
+            self._on_wcancelled(event[1])
         elif kind == "whide":
             self._hide_word()
         elif kind == "tray":
@@ -291,7 +357,7 @@ class App:
         elif kind == "region":
             self._on_region(event[1])
         elif kind == "region_error":
-            self.tray.balloon("框选截图翻译失败", str(event[1])[:200])
+            self.tray.balloon("框选截图翻译失败", self._clean_error(event[1]))
 
     # ------------------------------------------------------------ 监视 ----
     def _watch(self):
@@ -318,7 +384,7 @@ class App:
                 # F9：打开 / 关闭全文窗口（暂停时也能看）
                 f9_down = self._key_down(winapi.VK_F9)
                 if f9_down and not self._f9_was_down:
-                    self.events.put(("fulltext",))
+                    self._post(("fulltext",))
                 self._f9_was_down = f9_down
 
                 if not self.enabled:
@@ -326,22 +392,22 @@ class App:
                         # 暂停时按 Ctrl+Alt+T 翻译出来的气泡留着，按 Esc 才收起
                         if self.cur.source == "clip":
                             if winapi.key_down(winapi.VK_ESCAPE):
-                                self.events.put(("hide", True))
+                                self._post(("hide", True))
                         else:
-                            self.events.put(("hide", True))
+                            self._post(("hide", True))
                     if self.word is not None or self.bubble.word_visible:
-                        self.events.put(("whide",))
+                        self._post(("whide",))
                     key_was_down = False
-                    time.sleep(TICK)
+                    self._stop.wait(TICK)
                     continue
 
                 if self._is_excluded():
                     if self.cur is not None:
-                        self.events.put(("hide", True))
+                        self._post(("hide", True))
                     if self.word is not None or self.bubble.word_visible:
-                        self.events.put(("whide",))
+                        self._post(("whide",))
                     key_was_down = False
-                    time.sleep(TICK)
+                    self._stop.wait(TICK)
                     continue
 
                 cfg = self.settings.data
@@ -354,12 +420,12 @@ class App:
 
                 if own:                          # 鼠标在"原文"按钮上：什么都不做
                     outside_since = None
-                    time.sleep(TICK)
+                    self._stop.wait(TICK)
                     continue
 
                 if self._region_selector is not None:   # 正在框选截图：暂停取词
                     key_was_down = False
-                    time.sleep(TICK)
+                    self._stop.wait(TICK)
                     continue
 
                 want = False
@@ -406,19 +472,19 @@ class App:
                     if self.cur.source == "clip":
                         outside_since = None
                         if not self.shown:
-                            self.events.put(("reshow",))
+                            self._post(("reshow",))
                     elif inside:
                         outside_since = None
                         if not self.shown:
-                            self.events.put(("reshow",))
+                            self._post(("reshow",))
                     elif outside_since is None:
                         outside_since = now
                     elif now - outside_since > LEAVE_GRACE:
-                        self.events.put(("hide", False))
+                        self._post(("hide", False))
                         outside_since = None
                     if winapi.key_down(winapi.VK_ESCAPE) and not self._fulltext_open_flag():
-                        self.events.put(("hide", True))
-                        self.events.put(("whide",))
+                        self._post(("hide", True))
+                        self._post(("whide",))
                 # 鼠标离开了当前单词 → 收起单词气泡
                 if self.word_rect is not None:
                     if _inside(self.word_rect, x, y, 8):
@@ -426,11 +492,11 @@ class App:
                     elif word_outside_since is None:
                         word_outside_since = now
                     elif now - word_outside_since > 0.12:
-                        self.events.put(("whide",))
+                        self._post(("whide",))
                         word_outside_since = None
             except Exception:
                 LOG.exception("监视线程出错")
-            time.sleep(TICK)
+            self._stop.wait(TICK)
 
     # ------------------------------------------------------------ 取词 ----
     def _accept_paragraph(self, para):
@@ -477,6 +543,10 @@ class App:
             self._hide_word()
 
     def _over_limit(self, text):
+        return self._over_limit_chars(len(text or ""))
+
+    def _over_limit_chars(self, chars):
+        """再翻译 chars 个字符会不会超过今日上限（已预扣、尚未结算的请求也算在内）。"""
         try:
             limit = int(self.settings.get("daily_limit_chars", 0) or 0)
         except (TypeError, ValueError):
@@ -484,10 +554,65 @@ class App:
         if limit <= 0:
             return False
         try:
-            return bool(self.usage.would_exceed(limit, len(text or "")))
+            return bool(self.usage.would_exceed(limit, int(chars or 0)))
         except Exception:
             LOG.debug("检查每日限额失败", exc_info=True)
             return False
+
+    # ------------------------------------------------------------ 用量 ----
+    def _reserve_usage(self, chars_in, requests=1):
+        """发出请求前先记账（预扣），取消/失败/命中缓存时再退回。返回预扣量。"""
+        try:
+            self.usage.add(chars_in=int(chars_in), requests=int(requests))
+        except Exception:
+            LOG.debug("记录用量失败", exc_info=True)
+            return None
+        return (int(chars_in), int(requests))
+
+    def _refund_usage(self, charge):
+        """退回预扣的用量（请求没有真正产生费用：取消、失败、命中缓存）。"""
+        if not charge:
+            return
+        chars_in, requests = charge
+        try:
+            self.usage.add(chars_in=-int(chars_in), requests=-int(requests))
+        except Exception:
+            LOG.debug("退回用量失败", exc_info=True)
+
+    def _take_charge(self, ts):
+        charge = getattr(self, "_charge", None)
+        if charge is not None and charge[0] == ts:
+            self._charge = None
+            return charge[1]
+        return None
+
+    def _take_wcharge(self, ts):
+        charge = getattr(self, "_wcharge", None)
+        if charge is not None and charge[0] == ts:
+            self._wcharge = None
+            return charge[1]
+        return None
+
+    def _settle_usage(self, charge, full, out):
+        """按实际发生的请求结算：命中缓存全额退回；分块/回退多出来的请求补记差额；记输出字符。"""
+        try:
+            if charge and getattr(full, "cached", False):
+                self._refund_usage(charge)          # 缓存命中：没有发请求
+                return
+            actual = getattr(full, "requests", None)
+            if charge and isinstance(actual, int) and actual > charge[1]:
+                self.usage.add(requests=actual - charge[1])
+            self.usage.add(chars_out=len(out), requests=0)
+        except Exception:
+            LOG.debug("记录用量失败", exc_info=True)
+
+    @staticmethod
+    def _clean_error(msg):
+        """气泡里的错误提示：压掉换行、限制长度，别把整段 HTML/堆栈塞进气泡。"""
+        text = " ".join(str(msg or "").split())
+        if not text:
+            return "翻译失败"
+        return text[:199] + "…" if len(text) > 200 else text     # 含省略号不超过 200 字
 
     def _notify_limit(self):
         today = time.strftime("%Y-%m-%d")
@@ -504,7 +629,7 @@ class App:
         self.cur = para
         self.ts += 1
         if self._over_limit(para.text):
-            self.text, self.status, self.error = "", "今日翻译用量已达上限（可在设置里调整）", True
+            self.text, self.status, self.error = "", LIMIT_TEXT, True
             self._show_current()
             self._notify_limit()
             return
@@ -512,13 +637,8 @@ class App:
         self._show_current()
         cancel = threading.Event()
         self.cancel = cancel
-        try:
-            self.usage.add(chars_in=len(para.text or ""), requests=1)
-        except Exception:
-            LOG.debug("记录用量失败", exc_info=True)
-        threading.Thread(target=self._translate_worker,
-                         args=(para.text, self.ts, cancel, None, False),
-                         daemon=True, name="translate").start()
+        self._charge = (self.ts, self._reserve_usage(len(para.text or ""), 1))
+        self._spawn(self._translate_worker, (para.text, self.ts, cancel, None, False), "translate")
 
     def _show_current(self):
         self.shown = True
@@ -547,28 +667,37 @@ class App:
         if self.cancel is not None:
             self.cancel.set()
             self.cancel = None
+        charge = getattr(self, "_charge", None)
+        if charge is not None:
+            self._charge = None
+            self._refund_usage(charge[1])
+        self.ts += 1                          # 已经在路上的结果一律作废（气泡不会突然冒出旧译文）
 
     def _translate_worker(self, text, ts, cancel, prefer_model=None, force=False):
         def on_delta(piece):
-            self.events.put(("delta", ts, piece))
+            self._post(("delta", ts, piece))
         try:
+            if cancel is not None and cancel.is_set():
+                from translate import Cancelled
+                raise Cancelled()                 # 还没发请求就被取消了
             if self.mock:
                 from translate import mock_translate
                 full = mock_translate(text, on_delta, cancel)
             else:
                 full = self.translator.translate(text, on_delta=on_delta, cancel=cancel,
                                                  prefer_model=prefer_model, force=force)
-            self.events.put(("done", ts, full))
+            self._post(("done", ts, full))
         except Exception as e:
             from translate import Cancelled, TranslateError
             if isinstance(e, Cancelled):
+                self._post(("cancelled", ts))     # 通知主线程退回预扣的用量
                 return
             if isinstance(e, TranslateError):
                 msg = str(e)
             else:
                 LOG.exception("翻译出错")
                 msg = "内部错误：%s" % e
-            self.events.put(("error", ts, msg))
+            self._post(("error", ts, msg))
 
     def _on_delta(self, ts, piece):
         if ts != self.ts or self.cur is None:
@@ -584,6 +713,7 @@ class App:
             self.bubble.update(self.text, self.status, self.error)
 
     def _on_done(self, ts, full):
+        charge = self._take_charge(ts)        # 过期结果对应的预扣已经在取消时退回了
         if ts != self.ts or self.cur is None:
             return
         self.text = full
@@ -593,10 +723,7 @@ class App:
         if self.cur.source == "ocr":
             self.status += " · 截图识别"
         out = str(full or "")
-        try:
-            self.usage.add(chars_out=len(out), requests=0)
-        except Exception:
-            LOG.debug("记录用量失败", exc_info=True)
+        self._settle_usage(charge, full, out)
         if self.settings.get("history_enabled", True) and out.strip():
             try:
                 self.history.add(self.cur.text, out, model=self._last_model,
@@ -609,12 +736,22 @@ class App:
         self._refresh_fulltext()
 
     def _on_error(self, ts, msg):
+        charge = self._take_charge(ts)
+        if charge:
+            self._refund_usage(charge)         # 失败的请求没有产出，不计入用量
         if ts != self.ts or self.cur is None:
             return
+        msg = self._clean_error(msg)
         self.text, self.status, self.error = "", msg, True
         if self.shown:
             self.bubble.update("", msg, True)
         self._refresh_fulltext()
+
+    def _on_cancelled(self, ts):
+        """翻译线程被取消（鼠标移走/换段落/退出）：退回预扣的用量。"""
+        charge = self._take_charge(ts)
+        if charge:
+            self._refund_usage(charge)
 
     # ------------------------------------------------------------ 单词 ----
     def _on_word(self, word, sentence, rect):
@@ -628,17 +765,28 @@ class App:
         self._cancel_word()
         self.word, self.word_sentence, self.word_rect = word, sentence, rect
         self.word_ts += 1
+        chars = len(word or "") + len(sentence or "")
+        if self._over_limit_chars(chars):     # 单词解释同样受每日限额约束
+            self.word_text, self.word_status, self.word_error = "", LIMIT_TEXT, True
+            self.bubble.show_word(word, winapi.cursor_pos(), self.settings["font_size"])
+            self.bubble.update_word("", LIMIT_TEXT, True)
+            self._notify_limit()
+            return
         self.word_text, self.word_status, self.word_error = "", "查询中…", False
         self.bubble.show_word(word, winapi.cursor_pos(), self.settings["font_size"])
         cancel = threading.Event()
         self.word_cancel = cancel
-        threading.Thread(target=self._word_worker, args=(word, sentence, self.word_ts, cancel),
-                         daemon=True, name="word").start()
+        self._wcharge = (self.word_ts, self._reserve_usage(chars, 1))
+        self._spawn(self._word_worker, (word, sentence, self.word_ts, cancel), "word")
 
     def _cancel_word(self):
         if self.word_cancel is not None:
             self.word_cancel.set()
             self.word_cancel = None
+        charge = getattr(self, "_wcharge", None)
+        if charge is not None:
+            self._wcharge = None
+            self._refund_usage(charge[1])
 
     def _hide_word(self):
         if self.word is None and not self.bubble.word_visible:
@@ -650,25 +798,29 @@ class App:
 
     def _word_worker(self, word, sentence, ts, cancel):
         def on_delta(piece):
-            self.events.put(("wdelta", ts, piece))
+            self._post(("wdelta", ts, piece))
         try:
+            if cancel is not None and cancel.is_set():
+                from translate import Cancelled
+                raise Cancelled()
             if self.mock:
                 from translate import mock_explain_word
                 full = mock_explain_word(word, sentence, on_delta, cancel)
             else:
                 full = self.translator.explain_word(word, sentence, on_delta=on_delta,
                                                     cancel=cancel)
-            self.events.put(("wdone", ts, full))
+            self._post(("wdone", ts, full))
         except Exception as e:
             from translate import Cancelled, TranslateError
             if isinstance(e, Cancelled):
+                self._post(("wcancelled", ts))
                 return
             if isinstance(e, TranslateError):
                 msg = str(e)
             else:
                 LOG.exception("单词解释出错")
                 msg = "内部错误：%s" % e
-            self.events.put(("werror", ts, msg))
+            self._post(("werror", ts, msg))
 
     def _on_wdelta(self, ts, piece):
         if ts != self.word_ts or self.word is None:
@@ -684,16 +836,21 @@ class App:
             self.bubble.update_word(self.word_text, self.word_status, self.word_error)
 
     def _on_wdone(self, ts, full):
+        charge = self._take_wcharge(ts)
         if ts != self.word_ts or self.word is None:
             return
         self.word_text, self.word_status, self.word_error = full, "", False
         self.bubble.update_word(full, "", False)
         out = str(full or "")
-        try:
-            self.usage.add(chars_in=len(self.word or "") + len(self.word_sentence or ""),
-                           chars_out=len(out), requests=1)
-        except Exception:
-            LOG.debug("记录用量失败", exc_info=True)
+        if charge is None:
+            # 没有预扣记录（直接调用）：按一次请求记账
+            try:
+                self.usage.add(chars_in=len(self.word or "") + len(self.word_sentence or ""),
+                               chars_out=len(out), requests=1)
+            except Exception:
+                LOG.debug("记录用量失败", exc_info=True)
+        else:
+            self._settle_usage(charge, full, out)
         if self.settings.get("history_enabled", True) and out.strip():
             try:
                 self.vocab.add(self.word, self.word_sentence or "", out)
@@ -701,10 +858,19 @@ class App:
                 LOG.debug("记录生词失败", exc_info=True)
 
     def _on_werror(self, ts, msg):
+        charge = self._take_wcharge(ts)
+        if charge:
+            self._refund_usage(charge)
         if ts != self.word_ts or self.word is None:
             return
+        msg = self._clean_error(msg)
         self.word_text, self.word_status, self.word_error = "", msg, True
         self.bubble.update_word("", msg, True)
+
+    def _on_wcancelled(self, ts):
+        charge = self._take_wcharge(ts)
+        if charge:
+            self._refund_usage(charge)
 
     # ------------------------------------------------------------ 托盘 ----
     def _refresh_menu_state(self):
@@ -830,13 +996,8 @@ class App:
             self.bubble.update(self.text, self.status, self.error)
         cancel = threading.Event()
         self.cancel = cancel
-        try:
-            self.usage.add(chars_in=len(para.text or ""), requests=1)
-        except Exception:
-            LOG.debug("记录用量失败", exc_info=True)
-        threading.Thread(target=self._translate_worker,
-                         args=(para.text, ts, cancel, prefer_model, True),
-                         daemon=True, name="translate").start()
+        self._charge = (ts, self._reserve_usage(len(para.text or ""), 1))
+        self._spawn(self._translate_worker, (para.text, ts, cancel, prefer_model, True), "translate")
 
     def retry_translation(self):
         """气泡上的「重试」按钮：跳过缓存重新翻译当前段落。"""
@@ -844,7 +1005,7 @@ class App:
             self.tray.balloon("随行翻译气泡", "当前没有可重试的段落。")
             return
         if self._over_limit(self.cur.text):
-            self.text, self.status, self.error = "", "今日翻译用量已达上限（可在设置里调整）", True
+            self.text, self.status, self.error = "", LIMIT_TEXT, True
             if self.shown:
                 self.bubble.update("", self.status, True)
             self._notify_limit()
@@ -858,7 +1019,7 @@ class App:
             self.tray.balloon("随行翻译气泡", "当前没有可换模型的段落。")
             return
         if self._over_limit(para.text):
-            self.text, self.status, self.error = "", "今日翻译用量已达上限（可在设置里调整）", True
+            self.text, self.status, self.error = "", LIMIT_TEXT, True
             if self.shown:
                 self.bubble.update("", self.status, True)
             self._notify_limit()
@@ -906,17 +1067,16 @@ class App:
     def _on_region_selected(self, rect):
         self._region_selector = None
         LOG.info("框选区域 %s，开始识别", rect)
-        threading.Thread(target=self._region_worker, args=(rect,), daemon=True,
-                         name="region").start()
+        self._spawn(self._region_worker, (rect,), "region")
 
     def _region_worker(self, rect):
         try:
             from capture import read_region
             result = read_region(rect, effective_ocr_lang(self.settings), accept=None)
-            self.events.put(("region", result))
+            self._post(("region", result))
         except Exception as e:
             LOG.exception("框选截图识别失败")
-            self.events.put(("region_error", str(e)))
+            self._post(("region_error", str(e)))
 
     def _on_region(self, result):
         para = getattr(result, "paragraph", None)
@@ -954,6 +1114,7 @@ class App:
         except Exception:
             LOG.exception("重置今日用量失败")
             return
+        self._limit_notified = ""           # 重置后再次超限要重新提示
         self.tray.balloon("随行翻译气泡", "今日用量统计已重置")
 
     def _fulltext_alive(self):
@@ -1031,7 +1192,7 @@ class App:
         if self._clip_busy:
             return
         self._clip_busy = True
-        threading.Thread(target=self._clipboard_worker, daemon=True, name="clipboard").start()
+        self._spawn(self._clipboard_worker, (), "clipboard")
 
     def _clipboard_worker(self):
         """后台线程：模拟 Ctrl+C，读剪贴板，把结果丢回主线程。"""
@@ -1055,7 +1216,7 @@ class App:
             LOG.exception("读取剪贴板/选中文字失败")
         finally:
             self._clip_busy = False
-        self.events.put(("clipboard", text, previous))
+        self._post(("clipboard", text, previous))
 
     def _on_clipboard(self, text, previous=""):
         text = (text or "").strip()

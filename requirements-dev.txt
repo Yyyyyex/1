@@ -1,0 +1,9 @@
+# 开发环境：运行时 + 打包依赖。测试只用标准库 unittest，不需要 pytest。
+# 安装：python -m pip install -r requirements-dev.txt
+#
+# 运行测试：python -m unittest discover -s tests
+#   tests/test_windows_integration.py 需要 Windows 桌面会话；
+#   tests/test_fault_injection.py、tests/test_threads_and_usage.py 等纯 mock，不联网。
+
+-r requirements.txt
+-r requirements-build.txt
