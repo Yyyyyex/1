@@ -1,0 +1,6 @@
+# 运行时必需
+pillow>=10.0
+comtypes>=1.4
+winsdk>=1.0.0b10
+# 打包 EXE 时需要
+pyinstaller>=6.0

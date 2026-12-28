@@ -1,0 +1,17 @@
+{
+  "api_base": "http://127.0.0.1:8765/v1",
+  "api_key": "test-key",
+  "model": "mock-model",
+  "target_lang": "简体中文",
+  "trigger_mode": "hover",
+  "hold_key": "lshift",
+  "hover_delay_ms": 350,
+  "min_words": 4,
+  "show_original": false,
+  "show_dot": true,
+  "ocr_fallback": true,
+  "font_size": 13,
+  "proxy": "",
+  "autostart": false,
+  "timeout_s": 20
+}
