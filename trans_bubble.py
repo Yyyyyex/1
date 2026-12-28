@@ -135,6 +135,7 @@ class App:
         self._f9_was_down = False
         self._copied_job = None
         self._clip_busy = False
+        self._manual_origin = None
         self._fulltext_open = False
         self._backend_started = False
         self._limit_notified = ""
@@ -175,7 +176,7 @@ class App:
         self.menu_state = {}
         self._refresh_menu_state()
         self.tray = tray.Tray(resource_path("bubble.ico"), lambda: self.menu_state,
-                              lambda cmd: self.events.put(("tray", cmd)))
+                              lambda cmd: self.events.put(("tray", cmd)), hotkeys_enabled=False)
 
     # ------------------------------------------------------------ 启动 ----
     def start(self):
@@ -196,7 +197,7 @@ class App:
         self._notify_hotkey_fallback()
         if show_first_run and not self._configured() and not self.mock:
             self.root.after(800, self._open_first_run_settings)
-        elif not self.selftest:
+        elif not self.selftest and show_first_run and self.enabled:
             self.root.after(1200, self._welcome)
 
     def _open_first_run_settings(self):
@@ -205,6 +206,8 @@ class App:
 
     def _notify_hotkey_fallback(self):
         """热键被占用时提示一下：改用备用组合，或者彻底没注册上。"""
+        if not getattr(self.tray, "hotkeys_enabled", True):
+            return
         t = self._tray_mod
         errors = list(getattr(self.tray, "hotkey_errors", ()) or ())
         labels = dict(getattr(self.tray, "hotkey_labels", {}) or {})
@@ -226,7 +229,7 @@ class App:
     def _configured(self):
         """有没有配好翻译接口（API Key，或者自定义请求头里带了密钥）。"""
         from translate import has_custom_headers
-        return bool(self.settings["api_key"]
+        return bool(self.settings.get("provider") == "ollama" or self.settings["api_key"]
                     or has_custom_headers(self.settings["custom_headers"]))
 
     def _welcome(self):
@@ -387,9 +390,19 @@ class App:
                     self._post(("fulltext",))
                 self._f9_was_down = f9_down
 
+                # 点击操作后的鼠标还在原处，不能让下方窗口的自动取词覆盖手动结果。
+                origin = getattr(self, "_manual_origin", None)
+                if origin is not None and self.cur is not None and (
+                        not self.enabled or own or
+                        (abs(x - origin[0]) <= MOVE_EPS and abs(y - origin[1]) <= MOVE_EPS)):
+                    if winapi.key_down(winapi.VK_ESCAPE) and not self._fulltext_open_flag():
+                        self._post(("hide", True))
+                    self._stop.wait(TICK)
+                    continue
+
                 if not self.enabled:
                     if self.cur is not None:
-                        # 暂停时按 Ctrl+Alt+T 翻译出来的气泡留着，按 Esc 才收起
+                        # 暂停自动取词时仍允许手动翻译。
                         if self.cur.source == "clip":
                             if winapi.key_down(winapi.VK_ESCAPE):
                                 self._post(("hide", True))
@@ -511,6 +524,12 @@ class App:
     def _on_capture(self, seq, result):
         if seq != self.seq:                       # 鼠标已经去别处了
             return
+        if self._manual_origin is not None:
+            x, y = winapi.cursor_pos()
+            ox, oy = self._manual_origin
+            if not self.enabled or (abs(x - ox) <= MOVE_EPS and abs(y - oy) <= MOVE_EPS):
+                return
+            self._manual_origin = None
         if self._is_excluded():
             LOG.debug("取词 seq=%s：当前窗口在排除列表里", seq)
             self._on_hide(clear=True)
@@ -655,6 +674,7 @@ class App:
         if self.cur is None:
             return
         if clear:
+            self._manual_origin = None
             self._cancel_translation()
             self.cur = None
             self.text, self.status, self.error = "", "", False
@@ -893,6 +913,8 @@ class App:
         if cmd == t.CMD_TOGGLE:
             self.enabled = not self.enabled
             self._update_tip()
+            if self._home_dialog is not None:
+                self._home_dialog.set_enabled(self.enabled)
         elif cmd == t.CMD_MODE_HOVER:
             s.update(trigger_mode="hover")
         elif cmd in (t.CMD_MODE_HOLD_LSHIFT, t.CMD_MODE_HOLD_CTRL, t.CMD_MODE_HOLD_ALT):
@@ -1039,7 +1061,7 @@ class App:
         self._restart_translation(nxt)
 
     def _start_region(self):
-        """Ctrl+Alt+R / 托盘：全屏框选一块区域截图识别并翻译。"""
+        """从主页或托盘框选一块区域截图识别并翻译。"""
         if self._is_excluded():
             self.tray.balloon("随行翻译气泡", "当前窗口在排除列表里，不翻译。")
             return
@@ -1083,6 +1105,7 @@ class App:
         if para is None or len((para.text or "").strip()) < 2:
             self.tray.balloon("随行翻译气泡", "框选区域里没有识别到文字。")
             return
+        self._manual_origin = winapi.cursor_pos()
         self._start(para)
 
     def open_history(self):
@@ -1185,7 +1208,7 @@ class App:
         return is_excluded(info, apps, words)
 
     def _translate_clipboard(self):
-        """Ctrl+Alt+T：先尝试模拟 Ctrl+C 取选中文字，没有选中就用剪贴板内容。"""
+        """从托盘翻译选中文字，没有选中就用剪贴板内容。"""
         if self._is_excluded():
             self.tray.balloon("随行翻译气泡", "当前窗口在排除列表里，不翻译。")
             return
@@ -1200,7 +1223,7 @@ class App:
         text = ""
         try:
             previous = winapi.get_clipboard_text() or ""
-            # 热键 Ctrl+Alt+T 还没松开时注入 Ctrl+C，前台会收到 Ctrl+Alt+C，复制常常失败
+            # 等修饰键松开，避免前台收到其他组合。
             winapi.wait_hotkey_released()
             winapi.send_ctrl_c()
             deadline = time.monotonic() + 0.45
@@ -1225,6 +1248,7 @@ class App:
             return
         from capture import Paragraph
         x, y = winapi.cursor_pos()
+        self._manual_origin = (x, y)
         para = Paragraph(text, (x, y, x + 1, y + 1), "clip")
         LOG.info("翻译剪贴板/选中文字：%d 字", len(text))
         self._start(para)
@@ -1267,7 +1291,38 @@ class App:
         self._home_dialog = HomeDialog(
             self.root, self.settings, self._on_home_start,
             on_settings=lambda: self.open_settings(first_run=not self._configured()),
-            on_exit=self.quit, startup=startup)
+            on_exit=self.quit, startup=startup, enabled=self.enabled,
+            on_toggle=lambda: self._on_tray(self._tray_mod.CMD_TOGGLE),
+            on_translate=self._home_translate)
+
+    def _home_translate(self, action, source, target):
+        """主页直接翻译已复制文字或截图，成功时由主页关闭窗口。"""
+        if not self.mock and not self._configured():
+            self.open_settings(first_run=True)
+            return "请先配置翻译服务。"
+        if self._is_excluded():
+            return "当前窗口在排除列表里，不翻译。"
+        if action == "clipboard":
+            text = winapi.get_clipboard_text()
+            if not text or not text.strip():
+                return "剪贴板里没有可读取的文字，请先复制文字再试。"
+        elif action != "region":
+            raise ValueError(action)
+        self._apply_languages(source, target)
+        self._begin_backend(show_first_run=False)
+
+        def run():
+            if self._closing:
+                return
+            if action == "region":
+                self._start_region()
+            elif self._is_excluded():
+                self.tray.balloon("随行翻译气泡", "当前窗口在排除列表里，不翻译。")
+            else:
+                self._on_clipboard(text)
+
+        # 等主页退场，避免截到主页，也让排除检查作用于恢复的前台窗口。
+        self.root.after(150, run)
 
     def _on_home_start(self, source, target):
         self._apply_languages(source, target)

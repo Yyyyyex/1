@@ -35,11 +35,19 @@ CMD_QUIT = 1050
 MOD_ALT = 0x0001
 MOD_CONTROL = 0x0002
 MOD_SHIFT = 0x0004
+MOD_WIN = 0x0008
 MOD_NOREPEAT = 0x4000
 VK_P = 0x50
 VK_R = 0x52
 VK_S = 0x53
 VK_T = 0x54
+VK_F9 = 0x78
+VK_F10 = 0x79
+VK_F11 = 0x7A
+VK_F12 = 0x7B
+VK_F6 = 0x75
+VK_F7 = 0x76
+VK_F8 = 0x77
 HOTKEYS = {
     1: (MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_P, CMD_TOGGLE),
     2: (MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_S, CMD_SETTINGS),
@@ -54,9 +62,21 @@ HOTKEY_LABELS = {
 }
 # 主热键被别的程序占用时依次尝试的备用组合：id → [(修饰键, 虚拟键, 显示名), ...]
 HOTKEY_FALLBACKS = {
-    1: [(MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_P, "Ctrl+Alt+Shift+P")],
-    2: [(MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_S, "Ctrl+Alt+Shift+S")],
-    4: [(MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_R, "Ctrl+Alt+Shift+R")],
+    1: [(MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_P, "Ctrl+Alt+Shift+P"),
+        (MOD_CONTROL | MOD_ALT | MOD_WIN | MOD_NOREPEAT, VK_P, "Ctrl+Alt+Win+P")],
+    2: [(MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_S, "Ctrl+Alt+Shift+S"),
+        (MOD_CONTROL | MOD_ALT | MOD_WIN | MOD_NOREPEAT, VK_S, "Ctrl+Alt+Win+S")],
+    3: [(MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_T, "Ctrl+Alt+Shift+T"),
+        (MOD_CONTROL | MOD_ALT | MOD_WIN | MOD_NOREPEAT, VK_T, "Ctrl+Alt+Win+T")],
+    4: [(MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_R, "Ctrl+Alt+Shift+R"),
+        (MOD_CONTROL | MOD_ALT | MOD_WIN | MOD_NOREPEAT, VK_R, "Ctrl+Alt+Win+R")],
+}
+# 实机备用组合避开常见软件对字母组合的拦截，测试钩子继续使用 HOTKEY_FALLBACKS。
+HOTKEY_REAL_FALLBACKS = {
+    1: [(MOD_NOREPEAT, VK_F8, "F8")],
+    2: [(MOD_NOREPEAT, VK_F10, "F10")],
+    3: [(MOD_NOREPEAT, VK_F6, "F6")],
+    4: [(MOD_NOREPEAT, VK_F7, "F7")],
 }
 register_hook = None   # 测试钩子：(hwnd, hk_id, mods, vk) -> bool
 # 实际生效的组合名：注册时若主热键被占用会改成备用组合，界面从这里读（空串 = 没注册上）
@@ -158,7 +178,7 @@ class Tray:
     on_event(cmd) 在托盘线程里被调用，必须是线程安全的（主程序用队列转交）。
     """
 
-    def __init__(self, icon_path, get_state, on_event):
+    def __init__(self, icon_path, get_state, on_event, hotkeys_enabled=False):
         self._icon_path = icon_path
         self._get_state = get_state
         self._on_event = on_event
@@ -169,6 +189,7 @@ class Tray:
         self._hicon = None
         self._taskbar_created = 0
         self._tip = "随行翻译气泡"
+        self.hotkeys_enabled = bool(hotkeys_enabled)
         self._hotkeys = []            # 已成功注册的热键 id
         self.hotkey_errors = []       # 注册失败的热键说明（供主程序提示）
         self.hotkey_labels = dict(HOTKEY_LABELS)   # id → 实际生效的组合名
@@ -200,7 +221,10 @@ class Tray:
             return
         self._taskbar_created = user32.RegisterWindowMessageW("TaskbarCreated")
         self._add_icon()
-        self._register_hotkeys()
+        if self.hotkeys_enabled:
+            self._register_hotkeys()
+        else:
+            self.hotkey_labels = {}
         self._ready.set()
         msg = wt.MSG()
         while user32.GetMessageW(byref(msg), None, 0, 0) > 0:
@@ -217,10 +241,11 @@ class Tray:
                 continue
             err = ctypes.get_last_error()
             log.warning("全局热键 %s 注册失败（可能已被其它程序占用）：%s", label, err)
-            # Settings uses a fallback on the real Win32 conflict code. The test hook
-            # deliberately leaves last-error empty, so its registration contract stays stable.
-            fallbacks = HOTKEY_FALLBACKS.get(hk_id, ())
-            if hk_id == 2 and err != 1409:
+            # Settings and clipboard shortcuts use fallbacks on the real Win32
+            # conflict code. The test hook deliberately leaves last-error empty.
+            fallback_table = HOTKEY_FALLBACKS if register_hook is not None else HOTKEY_REAL_FALLBACKS
+            fallbacks = fallback_table.get(hk_id, ())
+            if hk_id in (2, 3) and err != 1409:
                 fallbacks = ()
             for f_mods, f_vk, f_label in fallbacks:
                 if self._try_hotkey(hk_id, f_mods, f_vk):
@@ -338,6 +363,8 @@ class Tray:
         mode, key = st.get("trigger_mode"), st.get("hold_key")
 
         def hk(hk_id):
+            if not getattr(self, "hotkeys_enabled", True):
+                return ""
             label = self.hotkey_labels.get(hk_id, "")
             return "（%s）" % label if label else ""
 

@@ -6,7 +6,6 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
 import ocrlang
-import tray
 import winapi
 from config import (AUTO_LANG, BUBBLE_SIDES, FONT_FAMILIES, LANGS, PROVIDER_BY_LABEL,
                     PROVIDER_LABELS, SOURCE_LANGS, STYLES, THEMES, _SECRET_LABELS,
@@ -899,23 +898,19 @@ class SettingsDialog:
         tk.Label(box, text='档案保存在程序目录的 profiles 文件夹；保存前会先保存当前设置。', fg='#666', anchor='w').pack(
             anchor='w', pady=(4, 0))
         self._refresh_profiles()
-        box = tk.LabelFrame(outer, text='快捷键与操作', padx=PAD, pady=PAD)
-        box.pack(fill='x', pady=(0, PAD))
-        self._section_widgets['shortcuts'] = box
-        tk.Label(box, text='全局热键（任何程序里都能用，不用先切回本程序）：\n'
-                           '  %s：暂停 / 恢复悬停翻译\n'
-                           '  %s：打开设置\n'
-                           '  %s：翻译剪贴板内容或当前选中的文字（会模拟 Ctrl+C 取选中文字）\n'
-                           '  %s：框选屏幕区域截图翻译\n'
-                           '气泡与窗口：\n'
-                           '  点气泡上的「复制」：把译文复制到剪贴板；「复制原文」：复制原文\n'
-                           '  点气泡上的「原文」：切换显示原文；「重试」：重新翻译；「换模型」：换下一个模型重译\n'
-                           '  F9：打开全文窗口（可滚动、可选中、可复制；再按 F9 或 Esc 关闭）\n'
-                           '  Esc：关闭当前气泡\n'
-                           '热键被其它程序占用时本程序会自动改用备用组合（如 Ctrl+Alt+Shift+P、Ctrl+Alt+Shift+R），都失败才写日志，其它功能不受影响。'
-                           % (tray.hotkey_text(1), tray.hotkey_text(2), tray.hotkey_text(3),
-                              tray.hotkey_text(4)),
-                 fg='#333', anchor='w', justify='left', wraplength=520).pack(fill='x')
+        box = tk.LabelFrame(outer, text='操作说明', padx=16, pady=12)
+        self._section_widgets['actions'] = box
+        for title, desc in (
+                ('暂停或恢复', '点击主页的「暂停翻译」或「恢复翻译」。运行中也可以左键点击托盘图标。'),
+                ('打开设置', '点击主页的「打开设置」，或右键点击托盘图标，选择「设置」。'),
+                ('剪贴板翻译', '先复制文字，再点击主页的「剪贴板翻译」。'),
+                ('选中文字', '选中文字后，右键点击托盘图标，选择「翻译剪贴板/选中文字」。'),
+                ('框选截图', '点击「框选截图翻译」，然后拖动鼠标选取屏幕区域。'),
+                ('翻译气泡', '点击气泡按钮可复制、显示原文、重试或切换模型。')):
+            tk.Label(box, text=title, font=('Microsoft YaHei UI', 10, 'bold'),
+                     fg='#1f2633').pack(anchor='w', pady=(6, 2))
+            tk.Label(box, text=desc, fg='#667085', justify='left',
+                     wraplength=550).pack(anchor='w', pady=(0, 8))
         self._refresh_usage()
         self._refresh_cache_count()
         row = tk.Frame(outer)
@@ -942,7 +937,7 @@ class SettingsDialog:
             ('ocr', 'OCR', '截图识别与语言包'),
             ('privacy', '隐私与排除', '敏感窗口控制'),
             ('history', '历史与数据', '缓存、历史和用量'),
-            ('shortcuts', '快捷键', '全局操作说明'),
+            ('actions', '操作说明', '主页和托盘操作'),
             ('profiles', '配置与档案', '导入、导出和档案'),
         )
         self._settings_nav_buttons = {}
@@ -983,7 +978,7 @@ class SettingsDialog:
             'ocr': ['ocr'],
             'privacy': ['privacy'],
             'history': ['ocr'],
-            'shortcuts': ['shortcuts'],
+            'actions': ['actions'],
             'profiles': ['profiles'],
         }
         wanted = groups.get(key, ['provider'])
@@ -1592,7 +1587,7 @@ class HomeDialog:
     '''启动主页 / 主页窗口：确认原文语言和译文语言，再进入托盘常驻翻译。'''
 
     def __init__(self, root, settings, on_start, on_settings=None, on_exit=None,
-                 startup=True):
+                 startup=True, on_toggle=None, on_translate=None, enabled=True):
         self.root = root
         self.settings = settings
         self.data = settings.data if hasattr(settings, 'data') else settings
@@ -1600,6 +1595,9 @@ class HomeDialog:
         self.on_settings = on_settings
         self.on_exit = on_exit
         self.startup = startup
+        self.on_toggle = on_toggle
+        self.on_translate = on_translate
+        self.enabled = enabled
         self._closed = False
         self.win = tk.Toplevel(root)
         self.win.title('随行翻译气泡' if startup else '随行翻译气泡 · 主页')
@@ -1638,11 +1636,31 @@ class HomeDialog:
                      font=('Microsoft YaHei UI', 9, 'bold')).pack(anchor='w')
             tk.Label(copy, text=desc, bg='#202633', fg='#9aa6bb',
                      font=('Microsoft YaHei UI', 8)).pack(anchor='w')
-        tk.Label(sidebar, text='快捷键', bg='#202633', fg='#8f9bb0',
-                 font=('Microsoft YaHei UI', 8)).pack(anchor='w', pady=(12, 2))
-        tk.Label(sidebar, text='%s 暂停\n%s 设置\n%s 剪贴板翻译' %
-                 (tray.hotkey_text(1), tray.hotkey_text(2), tray.hotkey_text(3)),
-                 bg='#202633', fg='#d2d8e4', font=('Consolas', 8), justify='left').pack(anchor='w')
+        tk.Frame(sidebar, bg='#394358', height=1).pack(fill='x', pady=(6, 14))
+        tk.Label(sidebar, text='常用操作', bg='#202633', fg='#b8c2d6',
+                 font=('Microsoft YaHei UI', 9)).pack(anchor='w', pady=(0, 6))
+
+        def action(title, callback):
+            button = tk.Button(sidebar, text=title, command=callback, anchor='w',
+                               bg='#30394a', fg='#ffffff', activebackground='#4752c4',
+                               activeforeground='#ffffff', font=('Microsoft YaHei UI', 10),
+                               relief='flat', bd=0, padx=14, pady=7, cursor='hand2')
+            button.pack(fill='x', pady=3)
+            button.bind('<Enter>', lambda e: button.configure(bg='#414e68'))
+            button.bind('<Leave>', lambda e: button.configure(bg='#30394a'))
+            return button
+
+        if self.on_toggle:
+            self.b_pause = action('暂停翻译', self.on_toggle)
+        if self.on_settings:
+            self.b_settings = action('打开设置', self._open_settings)
+        if self.on_translate:
+            self.b_clipboard = action('剪贴板翻译', lambda: self._translate('clipboard'))
+            self.b_region = action('框选截图翻译', lambda: self._translate('region'))
+        self.l_state = tk.Label(sidebar, bg='#202633', fg='#b8c2d6', justify='left',
+                                font=('Microsoft YaHei UI', 9))
+        self.l_state.pack(anchor='w', pady=(10, 0))
+        self.set_enabled(self.enabled)
         outer = tk.Frame(shell, padx=24, pady=20, bg='#f6f7fb')
         outer.pack(side='left', fill='both', expand=True)
 
@@ -1712,11 +1730,9 @@ class HomeDialog:
         tk.Label(outer, text='之后可在右下角托盘图标右键选择「主页（翻译语言）…」重新打开这里。',
                  fg='#888', anchor='w', justify='left', wraplength=510).pack(
             fill='x', pady=(12, 0))
-        tk.Label(outer, text='隐私：被翻译的段落会发送给你配置的接口服务商；可在「接口设置 → 排除列表」里排除网银、密码管理器等程序或窗口标题。\n'
-                             '快捷键：%s 暂停/恢复 · %s 设置 · %s 翻译剪贴板/选中文字 · %s 框选截图翻译 · F9 看全文。'
-                 % (tray.hotkey_text(1), tray.hotkey_text(2), tray.hotkey_text(3), tray.hotkey_text(4)),
-                 fg='#888', anchor='w', justify='left', wraplength=510).pack(
-            fill='x', pady=(6, 0))
+        tk.Label(outer, text='点击剪贴板或截图翻译会按当前语言进入托盘。左键点击托盘图标可暂停或恢复自动翻译。\n'
+                             '翻译内容会发送给配置的服务商，可在「设置 → 隐私与排除」里排除敏感窗口。',
+                 fg='#667085', anchor='w', justify='left', wraplength=700).pack(fill='x', pady=(6, 0))
 
         self.v_source.trace_add('write', lambda *_: self._update_hint())
         self.v_target.trace_add('write', lambda *_: self._update_hint())
@@ -1740,6 +1756,8 @@ class HomeDialog:
             return
 
         def visit(widget, surface=False):
+            if widget is self._home_sidebar:
+                return
             try:
                 cls = widget.winfo_class()
                 is_surface = surface or cls == "Labelframe"
@@ -1776,22 +1794,31 @@ class HomeDialog:
         try:
             self.b_start.configure(font=("Microsoft YaHei UI", 10, "bold"))
             self.l_error.configure(fg="#d92d20")
-            def force_sidebar(widget):
-                try:
-                    cls = widget.winfo_class()
-                    if cls in ("Frame", "Labelframe"):
-                        widget.configure(bg="#202633")
-                    elif cls == "Label":
-                        text = str(widget.cget("text"))
-                        fg = "#ffffff" if text in ("TransBubble", "随行翻译气泡") else "#c5cedc"
-                        widget.configure(bg="#202633", fg=fg)
-                    for child in widget.winfo_children():
-                        force_sidebar(child)
-                except tk.TclError:
-                    pass
-            force_sidebar(self._home_sidebar)
         except tk.TclError:
             pass
+
+    def set_enabled(self, enabled):
+        if self._closed:
+            return
+        self.enabled = enabled
+        if self.on_toggle:
+            self.b_pause.configure(text='暂停翻译' if enabled else '恢复翻译')
+        state = '开启' if enabled else '暂停'
+        self.l_state.configure(text=('启动后自动翻译' if self.startup else '自动翻译') + ' · ' + state,
+                               fg='#a5e5cf' if enabled else '#ffce87')
+
+    def _translate(self, action):
+        if self._closed or not self.on_translate:
+            return
+        source, target = self.v_source.get(), self.v_target.get()
+        if source == target:
+            self._update_hint()
+            return
+        error = self.on_translate(action, source, target)
+        if error:
+            self.l_error.config(text=error)
+        else:
+            self.close()
 
     def _update_hint(self):
         if not hasattr(self, 'l_hint') or self._closed:
@@ -1808,7 +1835,11 @@ class HomeDialog:
                 text = '只翻译「%s」的段落，并翻译成「%s」；其他语言会跳过。' % (source, target)
             self.l_hint.config(text=text)
         try:
-            self.b_start.config(state='disabled' if source == target else 'normal')
+            state = 'disabled' if source == target else 'normal'
+            self.b_start.config(state=state)
+            if self.on_translate:
+                self.b_clipboard.config(state=state)
+                self.b_region.config(state=state)
         except tk.TclError:
             pass
 
@@ -1817,7 +1848,7 @@ class HomeDialog:
             return
         api_key = str(self.data.get('api_key') or '')
         headers = self.data.get('custom_headers') or ''
-        configured = bool(api_key or has_custom_headers(headers))
+        configured = self.data.get("provider") == "ollama" or bool(api_key or has_custom_headers(headers))
         if configured:
             models = model_candidates(self.data)
             model_text = ' / '.join(models[:3])
