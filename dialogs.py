@@ -6,6 +6,12 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
 import ocrlang
+from dialog_style import apply_dialog_style
+from home_view import build_home, HELLO
+from ui_kit import WHITE, PAGE, LINE, INK, TEAL, MUTED, FONT, MINT
+from settings_view import (appearance_preview, category_banner, language_row, navigation, select_category, settings_header,
+                           settings_section)
+import tray
 import winapi
 from config import (AUTO_LANG, BUBBLE_SIDES, FONT_FAMILIES, LANGS, PROVIDER_BY_LABEL,
                     PROVIDER_LABELS, SOURCE_LANGS, STYLES, THEMES, _SECRET_LABELS,
@@ -54,6 +60,7 @@ class LanguagePackDialog:
         self.win.attributes('-topmost', True)
         self.win.protocol('WM_DELETE_WINDOW', self.close)
         self._build()
+        apply_dialog_style(self.win)
         self.refresh()
         self.win.lift()
         self.win.focus_force()
@@ -425,6 +432,7 @@ class FullTextDialog:
         self.win.protocol('WM_DELETE_WINDOW', self.close)
         self.win.bind('<Escape>', lambda _e: self.close())
         self._build()
+        apply_dialog_style(self.win)
         self.update_text(original, translation, status)
         self.win.lift()
         self.win.focus_force()
@@ -522,7 +530,8 @@ class FullTextDialog:
 
 class SettingsDialog:
     def __init__(self, root, settings, on_save, main_script, first_run=False, on_ocr_changed=None,
-                 cache=None, usage=None, on_cache_clear=None, on_usage_reset=None):
+                 cache=None, usage=None, on_cache_clear=None, on_usage_reset=None,
+                 hotkey_labels=None, category='provider'):
         self.settings = settings
         self.on_save = on_save
         self.on_ocr_changed = on_ocr_changed
@@ -531,125 +540,67 @@ class SettingsDialog:
         self.usage = usage
         self.on_cache_clear = on_cache_clear
         self.on_usage_reset = on_usage_reset
-        self.win = tk.Toplevel(root)
+        # 创建控件时可能触发 Tk 空闲布局，必须在首次布局前隐藏窗口。
+        self.win = tk.Toplevel(root, bg=PAGE)
+        self.win.withdraw()
+        self.win.settings_view = True
         self.win.title('随行翻译气泡 · 设置')
-        self.win.geometry('1040x720')
+        sw, sh = self.win.winfo_screenwidth(), self.win.winfo_screenheight()
+        w = max(860, min(1040, sw - 32))
+        h = max(560, min(760, sh - 90))
+        x, y = max(0, (sw - w) // 2), max(0, (sh - h) // 3)
         self.win.minsize(860, 560)
-        self.win.resizable(True, True)
+        self.win.geometry(f'{w}x{h}+{x}+{y}')
         self.win.attributes('-topmost', True)
         self.win.protocol('WM_DELETE_WINDOW', self.close)
         self._testing = False
         self._fetching = False
-        self._build(first_run)
-        self.win.update_idletasks()
-        req_w = self._outer.winfo_reqwidth()
-        req_h = self._outer.winfo_reqheight()
-        sw, sh = self.win.winfo_screenwidth(), self.win.winfo_screenheight()
-        max_h = max(360, sh - 160)
-        self._scroll_canvas.configure(width=req_w, height=min(req_h, max_h))
-        self.win.update_idletasks()
+        self._build(first_run, category)
+        self.refresh_hotkeys(hotkey_labels)
+        apply_dialog_style(self.win)
         self.win.bind('<MouseWheel>', self._on_mousewheel)
-        self._scroll_canvas.yview_moveto(0.0)
-        w, h = self.win.winfo_width(), self.win.winfo_height()
-        self.win.geometry('+%d+%d' % (max(0, (sw - w) // 2), max(0, (sh - h) // 3)))
-        self.win.lift()
-        self.win.focus_force()
+        # 画布和表单需要实际映射后的尺寸。首帧透明，等子控件排好再显示。
+        self.win.attributes('-alpha', 0.0)
+        self._scroll_canvas.bind('<Map>', self._on_canvas_mapped)
+        self.win.deiconify()
         self._describe_ocr()
-        self._apply_settings_theme()
 
-    def _apply_settings_theme(self):
-        """统一设置窗口的底色、卡片和控件层级，不改变现有字段与保存逻辑。"""
-        colors = {
-            "page": "#f6f7fb", "surface": "#ffffff", "ink": "#1f2633",
-            "muted": "#667085", "line": "#e4e7ec", "primary": "#5865f2",
-        }
-        try:
-            self.win.configure(bg=colors["page"])
-        except tk.TclError:
-            return
+    def _on_canvas_mapped(self, event):
+        # 顶层窗口的 Map 事件早于子控件，此时等画布完成首次 Configure 和重绘。
+        event.widget.unbind('<Map>')
+        self.win.after_idle(self._reveal)
 
-        def visit(widget, surface=False):
-            try:
-                cls = widget.winfo_class()
-                is_surface = surface or cls == "Labelframe"
-                if cls in ("Frame", "Labelframe"):
-                    keep_dark = str(widget.cget("bg")).lower() == "#202633"
-                    keep_header = widget is getattr(self, "_settings_header", None)
-                    widget.configure(bg="#202633" if keep_dark else ("#ffffff" if keep_header else (colors["surface"] if is_surface else colors["page"])))
-                    if cls == "Labelframe":
-                        widget.configure(fg=colors["ink"], relief="flat", bd=0,
-                                         highlightthickness=1, highlightbackground=colors["line"],
-                                         highlightcolor=colors["line"])
-                elif cls == "Label":
-                    old_fg = str(widget.cget("fg")).lower()
-                    old_bg = str(widget.cget("bg")).lower()
-                    in_header = widget.master is getattr(self, "_settings_header", None)
-                    widget.configure(bg="#202633" if old_bg == "#202633" else ("#ffffff" if in_header else (colors["surface"] if surface else colors["page"])),
-                                     fg=old_fg)
-                elif cls in ("Entry", "Text", "Spinbox"):
-                    widget.configure(bg=colors["surface"], fg=colors["ink"],
-                                     insertbackground=colors["ink"], relief="solid", bd=1)
-                elif cls == "Canvas":
-                    widget.configure(bg=colors["page"], highlightthickness=0)
-                elif cls == "Button":
-                    old_bg = str(widget.cget("bg")).lower()
-                    if old_bg in ("#202633", "#30394a"):
-                        widget.configure(bg=old_bg, fg="#ffffff" if old_bg == "#30394a" else "#c5cedc",
-                                         activebackground="#39445a", relief="flat", bd=0)
-                    else:
-                        widget.configure(bg=colors["surface"], fg=colors["muted"],
-                                         activebackground="#eef0ff", relief="solid", bd=1)
-                elif cls in ("Checkbutton", "Radiobutton"):
-                    widget.configure(bg=colors["surface"] if surface else colors["page"],
-                                     fg=colors["ink"], activebackground=colors["surface"] if surface else colors["page"])
-                for child in widget.winfo_children():
-                    visit(child, is_surface)
-            except tk.TclError:
-                return
+    def _reveal(self):
+        self.win.update_idletasks()
+        self.win.attributes('-alpha', 1.0)
+        self.win.focus_force()
 
-        for child in self.win.winfo_children():
-            visit(child, False)
-        try:
-            self.b_test.configure(bg=colors["primary"], fg="#ffffff", activebackground="#4752c4",
-                                  activeforeground="#ffffff", relief="flat", bd=0)
-            self._save_button.configure(bg=colors["primary"], fg="#ffffff", activebackground="#4752c4",
-                                        activeforeground="#ffffff", relief="flat", bd=0,
-                                        padx=10, pady=7)
-        except tk.TclError:
-            pass
-
-    def _build(self, first_run):
+    def _build(self, first_run, category):
         s = self.settings.data
         win = self.win
-        header = tk.Frame(win, bg='#ffffff', height=56, padx=24)
-        header.pack(fill='x')
-        header.pack_propagate(False)
-        self._settings_header = header
-        tk.Label(header, text='TransBubble', bg='#ffffff', fg='#1f2633',
-                 font=('Microsoft YaHei UI', 16, 'bold')).pack(side='left', pady=13)
-        tk.Frame(header, bg='#e4e7ec', width=1, height=18).pack(side='left', padx=12, pady=19)
-        tk.Label(header, text='设置', bg='#ffffff', fg='#667085',
-                 font=('Microsoft YaHei UI', 10)).pack(side='left', pady=17)
-        shell = tk.Frame(win, bg='#f6f7fb')
+        self._settings_header = settings_header(self)
+        shell = tk.Frame(win, bg=PAGE)
         shell.pack(fill='both', expand=True)
         self._settings_shell = shell
-        self._settings_sidebar = tk.Frame(shell, bg='#202633', width=208, padx=12, pady=16)
+        self._settings_sidebar = tk.Frame(shell, bg=WHITE, width=212, pady=16)
         self._settings_sidebar.pack(side='left', fill='y')
         self._settings_sidebar.pack_propagate(False)
-        self._scroll_canvas = tk.Canvas(shell, highlightthickness=0, bg='#f6f7fb')
+        tk.Frame(shell, width=1, bg=LINE).pack(side='left', fill='y')
+        self._scroll_canvas = tk.Canvas(shell, highlightthickness=0, bg=PAGE)
         scrollbar = tk.Scrollbar(shell, orient='vertical', command=self._scroll_canvas.yview)
         self._scroll_canvas.configure(yscrollcommand=scrollbar.set)
         scrollbar.pack(side='right', fill='y')
         self._scroll_canvas.pack(side='left', fill='both', expand=True)
-        outer = tk.Frame(self._scroll_canvas, padx=24, pady=18, bg='#f6f7fb')
+        outer = tk.Frame(self._scroll_canvas, padx=22, pady=18, bg=PAGE)
         self._outer = outer
         self._section_widgets = {}
+        category_banner(self)
         self._outer_window = self._scroll_canvas.create_window((0, 0), window=outer, anchor='nw')
         outer.bind('<Configure>', (lambda e: self._scroll_canvas.configure(scrollregion=self._scroll_canvas.bbox('all'))))
         self._scroll_canvas.bind('<Configure>', (lambda e: self._scroll_canvas.itemconfigure(self._outer_window, width=e.width)))
         if first_run:
-            tk.Label(outer, text='第一次使用：请填写接口地址和 API Key，点「获取模型列表」选一个主用模型，再点「测试连接」。', fg='#b42318', anchor='w', justify='left').pack(fill='x', pady=(0, PAD))
-            tk.Label(outer, text='隐私提示：被翻译的段落会发送给你配置的接口服务商。担心敏感内容时，请在下面的「排除列表」里填上网银、密码管理器等程序名或窗口标题关键词；排除后这些窗口不会被取词或翻译。', fg='#b42318', anchor='w', justify='left', wraplength=520).pack(fill='x', pady=(0, PAD))
+            tk.Label(outer, text='首次使用请填写接口地址和 API Key，获取模型列表后选择主用模型并测试连接。', fg='#007E78', wraplength=520, anchor='w', justify='left').pack(fill='x', pady=(0, PAD))
+            tk.Label(outer, text='译文请求会发送给所选服务商。请在「隐私与排除」中添加需要跳过的程序或窗口。', fg='#667085', anchor='w', justify='left', wraplength=520).pack(fill='x', pady=(0, PAD))
         elif self.settings.key_error:
             tk.Label(outer, text='保存的密钥解不开了（可能是换了 Windows 用户），请重新填写。', fg='#b42318', anchor='w', justify='left').pack(fill='x', pady=(0, PAD))
         if getattr(self.settings, 'secret_error', ''):
@@ -660,9 +611,8 @@ class SettingsDialog:
             tk.Label(outer, text='配置文件里的密钥是明文（%s）。点「保存」会重新加密；在此之前请勿把 settings.json 发给别人。'
                      % '、'.join(_SECRET_LABELS.get(k, k) for k in sorted(self.settings.plaintext_secrets)),
                      fg='#b42318', anchor='w', justify='left', wraplength=520).pack(fill='x', pady=(0, PAD))
-        box = tk.LabelFrame(outer, text='翻译引擎', padx=PAD, pady=PAD)
-        box.pack(fill='x', pady=(0, PAD))
-        self._section_widgets['provider'] = box
+        self._section_widgets['provider'] = settings_section(outer, '翻译引擎')
+        box = self._section_widgets['provider'].body
         cur_provider = s.get('provider', 'openai')
         if cur_provider not in PROVIDER_LABELS:
             cur_provider = 'openai'
@@ -670,10 +620,9 @@ class SettingsDialog:
         self._row(box, 0, '引擎', ttk.Combobox(box, textvariable=self.v_provider, width=26,
                                                values=list(PROVIDER_LABELS.values()), state='readonly'))
         self.l_provider_hint = tk.Label(box, text='', fg='#666', anchor='w', justify='left', wraplength=460)
-        self.l_provider_hint.grid(row=1, column=0, columnspan=2, sticky='w')
-        box = tk.LabelFrame(outer, text='AI 接口', padx=PAD, pady=PAD)
-        box.pack(fill='x', pady=(0, PAD))
-        self._section_widgets['api'] = box
+        self.l_provider_hint.grid(row=1, column=1, sticky='w', pady=(3,0))
+        self._section_widgets['api'] = settings_section(outer, '连接与模型')
+        box = self._section_widgets['api'].body
         self.v_base = tk.StringVar(value=s['api_base'])
         self.v_key = tk.StringVar(value=s['api_key'])
         self.v_proxy = tk.StringVar(value=s['proxy'])
@@ -692,7 +641,7 @@ class SettingsDialog:
         self.l_models.pack(side='left', padx=(PAD, 0))
         mlw = tk.Frame(mf, bd=1, relief='solid')
         mlw.pack(fill='x', pady=(4, 0))
-        self.model_canvas = tk.Canvas(mlw, width=360, height=112, highlightthickness=0)
+        self.model_canvas = tk.Canvas(mlw, width=360, height=84, highlightthickness=0)
         msb = tk.Scrollbar(mlw, orient='vertical', command=self.model_canvas.yview)
         self.model_canvas.configure(yscrollcommand=msb.set)
         msb.pack(side='right', fill='y')
@@ -739,9 +688,8 @@ class SettingsDialog:
         self.b_test.pack(side='left')
         self.l_test = tk.Label(row, text='', fg='#666', anchor='w', justify='left', wraplength=360)
         self.l_test.pack(side='left', padx=(PAD, 0))
-        box = tk.LabelFrame(outer, text='触发', padx=PAD, pady=PAD)
-        box.pack(fill='x', pady=(0, PAD))
-        self._section_widgets['trigger'] = box
+        self._section_widgets['trigger'] = settings_section(outer, '取词方式')
+        box = self._section_widgets['trigger'].body
         self.v_mode = tk.StringVar(value=s['trigger_mode'])
         self.v_delay = tk.IntVar(value=s['hover_delay_ms'])
         self.v_hold = tk.StringVar(value=dict(HOLD_KEYS).get(s['hold_key'], '左 Shift'))
@@ -754,9 +702,8 @@ class SettingsDialog:
         self._row(box, 2, '按住哪个键', ttk.Combobox(box, textvariable=self.v_hold, width=12, values=[n for _, n in HOLD_KEYS], state='readonly'))
         tk.Label(box, text='只认左 Shift：按住右 Shift 超过 8 秒会触发 Windows 的筛选键', fg='#666', anchor='w').grid(row=3, column=1, sticky='w', pady=(2, PAD))
         self._row(box, 4, '至少几个单词', tk.Spinbox(box, from_=1, to=20, textvariable=self.v_min_words, width=6))
-        box = tk.LabelFrame(outer, text='显示', padx=PAD, pady=PAD)
-        box.pack(fill='x', pady=(0, PAD))
-        self._section_widgets['appearance'] = box
+        self._section_widgets['language'] = settings_section(outer, '翻译语言')
+        box = self._section_widgets['language'].body
         self.v_source = tk.StringVar(value=s.get('source_lang', AUTO_LANG))
         self.v_lang = tk.StringVar(value=s['target_lang'])
         self.v_font = tk.IntVar(value=s['font_size'])
@@ -769,12 +716,9 @@ class SettingsDialog:
         self.v_bubble_side = tk.StringVar(value={
             'auto': '自动', 'below': '下方', 'above': '上方', 'cursor': '鼠标旁',
         }.get(s.get('bubble_side', 'auto'), '自动'))
-        self._row(box, 0, '原文语言', ttk.Combobox(box, textvariable=self.v_source, width=14,
-                                                values=SOURCE_LANGS, state='readonly'))
-        self._row(box, 1, '译文语言', ttk.Combobox(box, textvariable=self.v_lang, width=14,
-                                                values=LANGS, state='readonly'))
-        self.l_lang_error = tk.Label(box, text='', fg='#b42318', anchor='w', justify='left')
-        self.l_lang_error.grid(row=2, column=1, sticky='w')
+        language_row(self, box)
+        self._section_widgets['appearance'] = settings_section(outer, '文字与布局')
+        box = self._section_widgets['appearance'].body
         self._row(box, 3, '气泡字号', tk.Spinbox(box, from_=10, to=20, textvariable=self.v_font, width=6))
         self._row(box, 5, '气泡主题', ttk.Combobox(box, textvariable=self.v_theme, width=14,
                                                 values=['浅色', '深色'], state='readonly'))
@@ -784,18 +728,18 @@ class SettingsDialog:
                                               textvariable=self.v_bubble_width, width=6))
         self._row(box, 8, '气泡位置', ttk.Combobox(box, textvariable=self.v_bubble_side, width=14,
                                                 values=['自动', '下方', '上方', '鼠标旁'], state='readonly'))
-        tk.Label(box, text='主题只作用于气泡、单词卡与按钮；设置窗口保持系统默认配色', fg='#666', anchor='w').grid(
-            row=9, column=1, sticky='w')
+        tk.Label(box, text='主题仅应用于翻译气泡、单词卡与气泡按钮', fg='#666', anchor='w').grid(
+            row=9, column=0, columnspan=3, sticky='w', pady=(8,0))
+        appearance_preview(self, box)
         f = tk.Frame(box)
-        f.grid(row=10, column=0, columnspan=2, sticky='w', pady=(PAD, 0))
-        tk.Checkbutton(f, text='显示原文（也可以点气泡右上角的「原文」）', variable=self.v_original).pack(side='left')
-        tk.Checkbutton(f, text='随行小圆点（开启后鼠标停在单词上会解释单词）', variable=self.v_dot).pack(side='left', padx=(PAD, 0))
+        f.grid(row=10, column=0, columnspan=3, sticky='w', pady=(PAD, 0))
+        tk.Checkbutton(f, text='气泡中显示原文', variable=self.v_original).pack(side='left')
+        tk.Checkbutton(f, text='随行小圆点（悬停查看单词解释）', variable=self.v_dot).pack(side='left', padx=(PAD, 0))
         self.v_source.trace_add('write', lambda *_: self._update_lang_error())
         self.v_lang.trace_add('write', lambda *_: self._update_lang_error())
         self._update_lang_error()
-        box = tk.LabelFrame(outer, text='其他', padx=PAD, pady=PAD)
-        box.pack(fill='x', pady=(0, PAD))
-        self._section_widgets['ocr'] = box
+        self._section_widgets['ocr'] = settings_section(outer, '截图文字识别')
+        box = self._section_widgets['ocr'].body
         self.v_ocr = tk.BooleanVar(value=s['ocr_fallback'])
         self.v_autostart = tk.BooleanVar(value=winapi.get_autostart())
         tk.Checkbutton(box, text='读不到文字时用截图识别兜底', variable=self.v_ocr).pack(anchor='w')
@@ -805,6 +749,8 @@ class SettingsDialog:
         row.pack(anchor='w', padx=(PAD + 4, 0), pady=(0, PAD))
         tk.Button(row, text='识别语言库…', command=self.open_language_packs).pack(side='left')
         tk.Label(row, text='仅截图识别需要语言包；浏览器、Word 取词不需要', fg='#666', anchor='w').pack(side='left', padx=(PAD, 0))
+        self._section_widgets['history'] = settings_section(outer, '历史、缓存与用量')
+        box = self._section_widgets['history'].body
         self.v_cache = tk.BooleanVar(value=bool(s.get('cache_to_disk', False)))
         tk.Checkbutton(box, text='把译文存到硬盘（下次启动可以直接用；关掉会删除已存的文件）', variable=self.v_cache).pack(anchor='w')
         row = tk.Frame(box)
@@ -812,7 +758,8 @@ class SettingsDialog:
         self.l_cache_count = tk.Label(row, text='', fg='#666', anchor='w')
         self.l_cache_count.pack(side='left')
         tk.Button(row, text='清空缓存', command=self._clear_cache_clicked).pack(side='left', padx=(PAD, 0))
-        tk.Checkbutton(box, text='开机自动启动', variable=self.v_autostart).pack(anchor='w')
+        tk.Checkbutton(self._section_widgets['trigger'].body, text='开机自动启动',
+                       variable=self.v_autostart).grid(row=5, column=1, sticky='w', pady=PAD)
         self.v_history = tk.BooleanVar(value=bool(s.get('history_enabled', True)))
         tk.Checkbutton(box, text='记录翻译历史与生词本（保存在程序目录，可导出 CSV / Anki）', variable=self.v_history).pack(anchor='w')
         row = tk.Frame(box)
@@ -820,21 +767,20 @@ class SettingsDialog:
         tk.Label(row, text='每日字符上限').pack(side='left')
         self.v_daily_limit = tk.IntVar(value=int(s.get('daily_limit_chars', 0)))
         tk.Spinbox(row, from_=0, to=10000000, increment=1000, textvariable=self.v_daily_limit, width=10).pack(side='left', padx=(4, PAD))
-        tk.Label(row, text='0 = 不限；达到上限后当天不再翻译并弹出托盘提示', fg='#666').pack(side='left')
+        tk.Label(row, text='设为 0 不限量，达到上限后当天暂停翻译。', fg='#666').pack(side='left')
         row = tk.Frame(box)
         row.pack(anchor='w', pady=(4, 0))
         tk.Label(row, text='费用估算单价（元 / 百万字符）').pack(side='left')
         self.v_price = tk.StringVar(value=str(s.get('price_per_million_chars', 0.0)))
         tk.Entry(row, textvariable=self.v_price, width=10).pack(side='left', padx=(4, PAD))
-        tk.Label(row, text='0 = 不估算；只按字符数粗略估算，实际以服务商账单为准', fg='#666').pack(side='left')
+        tk.Label(row, text='设为 0 关闭估算，费用以服务商账单为准。', fg='#666').pack(side='left')
         self.l_usage = tk.Label(box, text='', fg='#666', anchor='w', justify='left', wraplength=430)
         self.l_usage.pack(anchor='w', pady=(4, 0))
         tk.Button(box, text='重置今日统计', command=self._reset_usage_clicked).pack(anchor='w', pady=(4, 0))
         self.v_price.trace_add('write', lambda *_: self._refresh_usage())
         self.v_daily_limit.trace_add('write', lambda *_: self._refresh_usage())
-        box = tk.LabelFrame(outer, text='翻译风格与术语', padx=PAD, pady=PAD)
-        box.pack(fill='x', pady=(0, PAD))
-        self._section_widgets['style'] = box
+        self._section_widgets['style'] = settings_section(outer, '翻译风格与术语')
+        box = self._section_widgets['style'].body
         self.v_style = tk.StringVar(value=s.get('style', '默认'))
         if self.v_style.get() not in STYLES:
             self.v_style.set('默认')
@@ -859,9 +805,8 @@ class SettingsDialog:
                            '（例如：保留原有换行；人名不要翻译）。',
                  fg='#666', anchor='w', justify='left', wraplength=380).grid(
             row=5, column=1, sticky='w', pady=(2, PAD))
-        box = tk.LabelFrame(outer, text='排除列表（不取词、不翻译）', padx=PAD, pady=PAD)
-        box.pack(fill='x', pady=(0, PAD))
-        self._section_widgets['privacy'] = box
+        self._section_widgets['privacy'] = settings_section(outer, '排除列表（不取词、不翻译）')
+        box = self._section_widgets['privacy'].body
         tk.Label(box, text='排除的程序', anchor='w').grid(row=0, column=0, sticky='nw', padx=(0, PAD), pady=2)
         self.t_exclude_apps = tk.Text(box, width=44, height=3, font=('Consolas', 9))
         self.t_exclude_apps.grid(row=0, column=1, sticky='w', pady=2)
@@ -878,9 +823,8 @@ class SettingsDialog:
                            '例如：网银、密码、Bank。',
                  fg='#666', anchor='w', justify='left', wraplength=380).grid(
             row=3, column=1, sticky='w', pady=(2, PAD))
-        box = tk.LabelFrame(outer, text='配置与档案', padx=PAD, pady=PAD)
-        box.pack(fill='x', pady=(0, PAD))
-        self._section_widgets['profiles'] = box
+        self._section_widgets['profiles'] = settings_section(outer, '导入、导出与切换')
+        box = self._section_widgets['profiles'].body
         row = tk.Frame(box)
         row.pack(anchor='w')
         tk.Button(row, text='导出配置…', command=self._export_config).pack(side='left')
@@ -898,62 +842,62 @@ class SettingsDialog:
         tk.Label(box, text='档案保存在程序目录的 profiles 文件夹；保存前会先保存当前设置。', fg='#666', anchor='w').pack(
             anchor='w', pady=(4, 0))
         self._refresh_profiles()
-        box = tk.LabelFrame(outer, text='操作说明', padx=16, pady=12)
-        self._section_widgets['actions'] = box
-        for title, desc in (
-                ('暂停或恢复', '点击主页的「暂停翻译」或「恢复翻译」。运行中也可以左键点击托盘图标。'),
-                ('打开设置', '点击主页的「打开设置」，或右键点击托盘图标，选择「设置」。'),
-                ('剪贴板翻译', '先复制文字，再点击主页的「剪贴板翻译」。'),
-                ('选中文字', '选中文字后，右键点击托盘图标，选择「翻译剪贴板/选中文字」。'),
-                ('框选截图', '点击「框选截图翻译」，然后拖动鼠标选取屏幕区域。'),
-                ('翻译气泡', '点击气泡按钮可复制、显示原文、重试或切换模型。')):
-            tk.Label(box, text=title, font=('Microsoft YaHei UI', 10, 'bold'),
-                     fg='#1f2633').pack(anchor='w', pady=(6, 2))
-            tk.Label(box, text=desc, fg='#667085', justify='left',
-                     wraplength=550).pack(anchor='w', pady=(0, 8))
+        self._section_widgets['actions'] = settings_section(outer, '全局快捷键')
+        box = self._section_widgets['actions'].body
+        box.custom_style = True
+        box.grid_columnconfigure(0, weight=1)
+        self.hotkey_rows = {}
+        for i, title in enumerate(('暂停 / 恢复自动翻译', '打开设置', '翻译选中文字或剪贴板', '框选截图翻译'), 1):
+            tk.Label(box, text=title, bg=WHITE, fg=INK, font=(FONT,-14)).grid(
+                row=i, column=0, sticky='w', pady=9)
+            key = tk.Label(box, font=('Consolas',-15,'bold'), width=19, padx=5, pady=4)
+            key.grid(row=i, column=1, padx=(4,14))
+            state = tk.Label(box, bg=WHITE, anchor='w', width=10, font=(FONT,-13))
+            state.grid(row=i, column=2, sticky='w')
+            self.hotkey_rows[i] = key, state
+        self.l_shortcuts = tk.Label(box, bg=WHITE, fg=MUTED, font=(FONT,-13), wraplength=490,
+                                    anchor='w', justify='left')
+        self.l_shortcuts.grid(row=5, column=0, columnspan=3, sticky='w', pady=(10,0))
+        self._section_widgets['guide'] = settings_section(outer, '操作说明')
+        box = self._section_widgets['guide'].body
+        for i, (title, desc) in enumerate((
+                ('F9', '打开或关闭全文窗口，查看原文和译文。'),
+                ('Esc', '关闭全文窗口、取消框选或收起翻译气泡。'),
+                ('选词翻译', '选中文字后按快捷键并松开。没有选中文字时会读取剪贴板。'),
+                ('托盘菜单', '左键暂停或恢复自动翻译，右键可使用全部四项操作。'),
+                ('翻译气泡', '鼠标移到图标上查看操作名称，点击可复制、显示原文或重试。'))):
+            tk.Label(box, text=title, font=(FONT,-13,'bold'), fg=TEAL).grid(
+                row=i, column=0, sticky='nw', pady=6)
+            tk.Label(box, text=desc, fg=MUTED, justify='left', wraplength=410).grid(
+                row=i, column=1, sticky='w', pady=6)
         self._refresh_usage()
         self._refresh_cache_count()
-        row = tk.Frame(outer)
-        row.pack(fill='x')
-        self._settings_footer = row
-        self._save_button = tk.Button(row, text='应用设置', width=10, command=self.save)
-        self._save_button.pack(side='right')
-        tk.Button(row, text='取消', width=10, command=self.close).pack(side='right', padx=(0, PAD))
-        self._populate_settings_sidebar()
-        self._show_settings_sections('provider')
+        navigation(self)
+        self._show_settings_sections(category)
 
-    def _populate_settings_sidebar(self):
-        """构建左侧分类导航，点击后滚动到对应设置区。"""
-        side = self._settings_sidebar
-        tk.Label(side, text='设置', bg='#202633', fg='#ffffff',
-                 font=('Microsoft YaHei UI', 14, 'bold')).pack(anchor='w')
-        tk.Label(side, text='按类别管理翻译体验', bg='#202633', fg='#aeb8c9',
-                 font=('Microsoft YaHei UI', 9)).pack(anchor='w', pady=(3, 19))
-        nav = (
-            ('provider', '接口与模型', '服务、密钥和模型'),
-            ('translation', '翻译', '语言、风格和术语'),
-            ('trigger', '触发', '悬停和快捷触发'),
-            ('appearance', '外观', '气泡、字体和主题'),
-            ('ocr', 'OCR', '截图识别与语言包'),
-            ('privacy', '隐私与排除', '敏感窗口控制'),
-            ('history', '历史与数据', '缓存、历史和用量'),
-            ('actions', '操作说明', '主页和托盘操作'),
-            ('profiles', '配置与档案', '导入、导出和档案'),
-        )
-        self._settings_nav_buttons = {}
-        for key, title, desc in nav:
-            button = tk.Button(side, text=title, anchor='w', relief='flat', bd=0,
-                               bg='#30394a' if key == 'provider' else '#202633',
-                               fg='#ffffff' if key == 'provider' else '#c5cedc',
-                               activebackground='#39445a', activeforeground='#ffffff',
-                               padx=10, pady=7,
-                               command=(lambda k=key: self._scroll_to_setting(k)))
-            button.pack(fill='x', pady=2)
-            self._settings_nav_buttons[key] = button
-        tk.Frame(side, bg='#3a4353', height=1).pack(fill='x', pady=16)
-        tk.Label(side, text='保存前请确认接口地址和 API Key。\n隐私敏感窗口可以在排除列表中跳过。',
-                 bg='#202633', fg='#9aa6bb', font=('Microsoft YaHei UI', 8),
-                 justify='left', wraplength=155).pack(anchor='w')
+    def refresh_hotkeys(self, labels):
+        # 启动主页可以在托盘注册前打开设置，不能把默认值误报为已生效。
+        pending = labels is None
+        for i, (key, state) in self.hotkey_rows.items():
+            default = tray.HOTKEY_LABELS[i]
+            actual = default if pending else labels.get(i, '')
+            if pending:
+                status, color = '待启动', MUTED
+            elif not actual:
+                status, color = '未生效', '#B34A22'
+            elif actual != default:
+                status, color = '备用已生效', TEAL
+            else:
+                status, color = '已生效', TEAL
+            key.configure(text=actual or '—', bg=MINT if actual and not pending else PAGE, fg=color)
+            state.configure(text=status, fg=color)
+        if pending:
+            hint = '以上为默认组合。点击「开始使用」后注册，冲突时自动尝试备用键。'
+        else:
+            failed = [tray.HOTKEY_LABELS[i] for i in self.hotkey_rows if not labels.get(i)]
+            hint = ('、'.join(failed) + ' 及其备用键均未注册成功，请使用托盘菜单。'
+                    if failed else '默认组合不可用时，暂停和设置优先改用 Ctrl+F8 和 Ctrl+F7。')
+        self.l_shortcuts.configure(text=hint)
 
     def _scroll_to_setting(self, key):
         if key not in self._settings_nav_buttons:
@@ -961,10 +905,6 @@ class SettingsDialog:
         try:
             self._show_settings_sections(key)
             self._scroll_canvas.yview_moveto(0.0)
-            for name, button in self._settings_nav_buttons.items():
-                selected = name == key
-                button.configure(bg='#30394a' if selected else '#202633',
-                                 fg='#ffffff' if selected else '#c5cedc')
         except tk.TclError:
             pass
 
@@ -972,35 +912,24 @@ class SettingsDialog:
         """只显示当前分类相关的卡片，让左侧导航和右侧内容保持对应。"""
         groups = {
             'provider': ['provider', 'api'],
-            'translation': ['appearance', 'style'],
+            'translation': ['language', 'style'],
             'trigger': ['trigger'],
             'appearance': ['appearance'],
             'ocr': ['ocr'],
             'privacy': ['privacy'],
-            'history': ['ocr'],
-            'actions': ['actions'],
+            'history': ['history'],
+            'actions': ['actions', 'guide'],
             'profiles': ['profiles'],
         }
-        wanted = groups.get(key, ['provider'])
+        if getattr(self, '_settings_active_category', None) == key:
+            return
+        select_category(self, key)
         for section in self._section_widgets.values():
-            try:
-                section.pack_forget()
-            except tk.TclError:
-                pass
-        for name in wanted:
-            section = self._section_widgets.get(name)
-            if section is None:
-                continue
-            section.pack(fill='x', pady=(0, PAD), before=self._settings_footer)
-        try:
-            self._outer.update_idletasks()
-            self._scroll_canvas.configure(scrollregion=self._scroll_canvas.bbox('all'))
-        except tk.TclError:
-            pass
-        try:
-            self._settings_active_category = key
-        except Exception:
-            pass
+            section.pack_forget()
+        for name in groups[key]:
+            self._section_widgets[name].pack(fill='x', pady=(0, 14))
+        # 外层 Frame 的 Configure 绑定会根据最终尺寸同步滚动范围。
+        self._settings_active_category = key
 
     @staticmethod
     def _row(parent, row, label, widget):
@@ -1067,8 +996,11 @@ class SettingsDialog:
             else:
                 tk.Checkbutton(row, text='备用', variable=var,
                                command=self._update_model_hint).pack(side='right', padx=(PAD, 0))
-        self._model_frame.update_idletasks()
-        self.model_canvas.configure(scrollregion=self.model_canvas.bbox('all') or (0, 0, 0, 0))
+        # 初始化时由整窗统一应用样式。后续更新只处理新行，滚动范围由 Configure 同步。
+        if hasattr(self, 'l_model_hint'):
+            apply_dialog_style(self._model_frame)
+        if not self._model_order:
+            self.model_canvas.configure(scrollregion=(0, 0, 0, 0))
         self._update_model_hint()
 
     def _on_primary_changed(self):
@@ -1236,7 +1168,7 @@ class SettingsDialog:
         elif p == 'openai' and not base:
             self.v_base.set('https://api.deepseek.com/v1')
         hint = {
-            'openai': '默认 DeepSeek；也支持其它 OpenAI 兼容接口（填接口地址、Key，再选模型）。',
+            'openai': '默认使用 DeepSeek，也支持其他兼容 OpenAI 的接口。',
             'ollama': '本地离线翻译：不填 Key；接口地址默认 http://127.0.0.1:11434/v1，模型填本机已下载的（如 qwen2.5:7b）。',
             'deepl': 'DeepL：只填 API Key；接口地址留空自动用官方地址（Key 以 :fx 结尾用免费版）。不需要选模型。',
             'google': 'Google Cloud Translation：只填 API Key；接口地址留空自动用官方地址。不需要选模型。',
@@ -1587,12 +1519,15 @@ class HomeDialog:
     '''启动主页 / 主页窗口：确认原文语言和译文语言，再进入托盘常驻翻译。'''
 
     def __init__(self, root, settings, on_start, on_settings=None, on_exit=None,
-                 startup=True, on_toggle=None, on_translate=None, enabled=True):
+                 startup=True, on_toggle=None, on_translate=None, enabled=True,
+                 on_shortcuts=None, hotkey_labels=None):
         self.root = root
         self.settings = settings
         self.data = settings.data if hasattr(settings, 'data') else settings
         self.on_start = on_start
         self.on_settings = on_settings
+        self.on_shortcuts = on_shortcuts
+        self.hotkey_labels = hotkey_labels
         self.on_exit = on_exit
         self.startup = startup
         self.on_toggle = on_toggle
@@ -1604,198 +1539,12 @@ class HomeDialog:
         self.win.resizable(False, False)
         self.win.attributes('-topmost', True)
         self.win.protocol('WM_DELETE_WINDOW', self._on_window_close)
-        self._build()
+        build_home(self)
         self.win.update_idletasks()
         self._center()
         self.win.lift()
         self.win.focus_force()
         self.win.bind('<Return>', lambda _e: self._start())
-
-    def _build(self):
-        shell = tk.Frame(self.win, bg='#f6f7fb')
-        shell.pack(fill='both', expand=True)
-        sidebar = tk.Frame(shell, bg='#202633', width=208, padx=15, pady=18)
-        self._home_sidebar = sidebar
-        sidebar.pack(side='left', fill='y')
-        sidebar.pack_propagate(False)
-        tk.Label(sidebar, text='TransBubble', bg='#202633', fg='#ffffff',
-                 font=('Microsoft YaHei UI', 13, 'bold')).pack(anchor='w')
-        tk.Label(sidebar, text='随行翻译气泡', bg='#202633', fg='#aeb8c9',
-                 font=('Microsoft YaHei UI', 9)).pack(anchor='w', pady=(2, 24))
-        for number, title, desc in (
-                ('01', '翻译语言', '选择原文与译文'),
-                ('02', '阅读方式', '悬停即可翻译'),
-                ('03', '开始使用', '托盘中随时调整')):
-            item = tk.Frame(sidebar, bg='#202633')
-            item.pack(fill='x', pady=(0, 17))
-            tk.Label(item, text=number, bg='#5865f2' if number == '01' else '#30394a',
-                     fg='#ffffff', width=3, font=('Consolas', 8, 'bold'), pady=4).pack(side='left', anchor='n')
-            copy = tk.Frame(item, bg='#202633')
-            copy.pack(side='left', padx=(8, 0))
-            tk.Label(copy, text=title, bg='#202633', fg='#ffffff',
-                     font=('Microsoft YaHei UI', 9, 'bold')).pack(anchor='w')
-            tk.Label(copy, text=desc, bg='#202633', fg='#9aa6bb',
-                     font=('Microsoft YaHei UI', 8)).pack(anchor='w')
-        tk.Frame(sidebar, bg='#394358', height=1).pack(fill='x', pady=(6, 14))
-        tk.Label(sidebar, text='常用操作', bg='#202633', fg='#b8c2d6',
-                 font=('Microsoft YaHei UI', 9)).pack(anchor='w', pady=(0, 6))
-
-        def action(title, callback):
-            button = tk.Button(sidebar, text=title, command=callback, anchor='w',
-                               bg='#30394a', fg='#ffffff', activebackground='#4752c4',
-                               activeforeground='#ffffff', font=('Microsoft YaHei UI', 10),
-                               relief='flat', bd=0, padx=14, pady=7, cursor='hand2')
-            button.pack(fill='x', pady=3)
-            button.bind('<Enter>', lambda e: button.configure(bg='#414e68'))
-            button.bind('<Leave>', lambda e: button.configure(bg='#30394a'))
-            return button
-
-        if self.on_toggle:
-            self.b_pause = action('暂停翻译', self.on_toggle)
-        if self.on_settings:
-            self.b_settings = action('打开设置', self._open_settings)
-        if self.on_translate:
-            self.b_clipboard = action('剪贴板翻译', lambda: self._translate('clipboard'))
-            self.b_region = action('框选截图翻译', lambda: self._translate('region'))
-        self.l_state = tk.Label(sidebar, bg='#202633', fg='#b8c2d6', justify='left',
-                                font=('Microsoft YaHei UI', 9))
-        self.l_state.pack(anchor='w', pady=(10, 0))
-        self.set_enabled(self.enabled)
-        outer = tk.Frame(shell, padx=24, pady=20, bg='#f6f7fb')
-        outer.pack(side='left', fill='both', expand=True)
-
-        tk.Label(outer, text='开始一次舒适的阅读' if self.startup else '调整你的翻译偏好',
-                 font=('Microsoft YaHei UI', 24, 'bold'),
-                 anchor='w').pack(fill='x')
-        intro = ('选好语言后，鼠标停在文字上即可看到译文。')
-        if not self.startup:
-            intro = '修改语言后会立即应用到托盘翻译。'
-        tk.Label(outer, text=intro, fg='#667085', anchor='w', justify='left',
-                 font=('Microsoft YaHei UI', 10), wraplength=700).pack(fill='x', pady=(4, 16))
-
-        lang_box = tk.LabelFrame(outer, text='翻译语言', padx=14, pady=12)
-        lang_box.pack(fill='x')
-        row = tk.Frame(lang_box)
-        row.pack(fill='x')
-
-        left = tk.Frame(row)
-        left.pack(side='left', anchor='n')
-        tk.Label(left, text='原文语言（要翻译什么语言）', anchor='w').pack(anchor='w')
-        source = str(self.data.get('source_lang') or AUTO_LANG)
-        if source not in SOURCE_LANGS:
-            source = AUTO_LANG
-        self.v_source = tk.StringVar(value=source)
-        self.c_source = ttk.Combobox(left, textvariable=self.v_source, values=SOURCE_LANGS, height=14,
-                                     state='readonly', width=18)
-        self.c_source.pack(anchor='w', pady=(5, 0))
-
-        tk.Label(row, text='→', font=('Microsoft YaHei UI', 16), fg='#666').pack(
-            side='left', padx=16, pady=(18, 0))
-
-        right = tk.Frame(row)
-        right.pack(side='left', anchor='n')
-        tk.Label(right, text='译文语言（翻译成什么语言）', anchor='w').pack(anchor='w')
-        target = str(self.data.get('target_lang') or '简体中文')
-        if target not in LANGS:
-            target = '简体中文'
-        self.v_target = tk.StringVar(value=target)
-        self.c_target = ttk.Combobox(right, textvariable=self.v_target, values=LANGS, height=14,
-                                     state='readonly', width=18)
-        self.c_target.pack(anchor='w', pady=(5, 0))
-
-        self.l_hint = tk.Label(lang_box, text='', fg='#666', anchor='w', justify='left',
-                               wraplength=510)
-        self.l_hint.pack(fill='x', pady=(10, 0))
-        self.l_error = tk.Label(lang_box, text='', fg='#b42318', anchor='w', justify='left',
-                                wraplength=510)
-        self.l_error.pack(fill='x')
-
-        self.l_api = tk.Label(outer, text='', fg='#666', anchor='w', justify='left',
-                              wraplength=510)
-        self.l_api.pack(fill='x', pady=(12, 0))
-
-        btns = tk.Frame(outer)
-        btns.pack(fill='x', pady=(16, 0))
-        self.b_start = tk.Button(btns, text='开始使用' if self.startup else '保存并关闭',
-                                 width=13, command=self._start, default='active')
-        self.b_start.pack(side='right')
-        if self.on_settings:
-            tk.Button(btns, text='接口设置…', width=12,
-                      command=self._open_settings).pack(side='right', padx=(0, 10))
-        if self.startup:
-            tk.Button(btns, text='退出程序', width=8, command=self._exit).pack(side='left')
-        else:
-            tk.Button(btns, text='关闭', width=8, command=self.close).pack(side='left')
-
-        tk.Label(outer, text='之后可在右下角托盘图标右键选择「主页（翻译语言）…」重新打开这里。',
-                 fg='#888', anchor='w', justify='left', wraplength=510).pack(
-            fill='x', pady=(12, 0))
-        tk.Label(outer, text='点击剪贴板或截图翻译会按当前语言进入托盘。左键点击托盘图标可暂停或恢复自动翻译。\n'
-                             '翻译内容会发送给配置的服务商，可在「设置 → 隐私与排除」里排除敏感窗口。',
-                 fg='#667085', anchor='w', justify='left', wraplength=700).pack(fill='x', pady=(6, 0))
-
-        self.v_source.trace_add('write', lambda *_: self._update_hint())
-        self.v_target.trace_add('write', lambda *_: self._update_hint())
-        self._update_hint()
-        self._refresh_api()
-        self._apply_home_theme()
-
-    def _apply_home_theme(self):
-        """给主页套用统一的轻量桌面主题，保留现有控件和业务行为。"""
-        colors = {
-            "page": "#f6f7fb", "surface": "#ffffff", "ink": "#1f2633",
-            "muted": "#667085", "line": "#e4e7ec", "primary": "#5865f2",
-            "primary_dark": "#4752c4",
-        }
-        try:
-            self.win.configure(bg=colors["page"])
-            self.win.geometry("1040x700")
-            self.win.minsize(900, 620)
-            self.win.resizable(True, False)
-        except tk.TclError:
-            return
-
-        def visit(widget, surface=False):
-            if widget is self._home_sidebar:
-                return
-            try:
-                cls = widget.winfo_class()
-                is_surface = surface or cls == "Labelframe"
-                if cls in ("Frame", "Labelframe"):
-                    widget.configure(bg=colors["surface"] if is_surface else colors["page"])
-                    if cls == "Labelframe":
-                        widget.configure(fg=colors["ink"], relief="flat", bd=0,
-                                         highlightthickness=1, highlightbackground=colors["line"],
-                                         highlightcolor=colors["line"])
-                elif cls == "Label":
-                    old_fg = str(widget.cget("fg")).lower()
-                    semantic = old_fg in ("#b42318", "#d92d20", "#1a7f37", "#12b76a")
-                    old_bg = str(widget.cget("bg")).lower()
-                    bg = "#202633" if old_bg == "#202633" else (colors["surface"] if surface else colors["page"])
-                    widget.configure(bg=bg,
-                                     fg=old_fg if semantic or old_bg == "#202633" else colors["muted"])
-                elif cls == "Button":
-                    if widget is self.b_start:
-                        widget.configure(bg=colors["primary"], fg="#ffffff",
-                                         activebackground=colors["primary_dark"],
-                                         activeforeground="#ffffff", relief="flat", bd=0,
-                                         padx=12, pady=9)
-                    else:
-                        widget.configure(bg=colors["surface"], fg=colors["muted"],
-                                         activebackground="#eef0ff", relief="solid", bd=1)
-                for child in widget.winfo_children():
-                    visit(child, is_surface)
-            except tk.TclError:
-                return
-
-        children = self.win.winfo_children()
-        if children:
-            visit(children[0], False)
-        try:
-            self.b_start.configure(font=("Microsoft YaHei UI", 10, "bold"))
-            self.l_error.configure(fg="#d92d20")
-        except tk.TclError:
-            pass
 
     def set_enabled(self, enabled):
         if self._closed:
@@ -1803,9 +1552,8 @@ class HomeDialog:
         self.enabled = enabled
         if self.on_toggle:
             self.b_pause.configure(text='暂停翻译' if enabled else '恢复翻译')
-        state = '开启' if enabled else '暂停'
-        self.l_state.configure(text=('启动后自动翻译' if self.startup else '自动翻译') + ' · ' + state,
-                               fg='#a5e5cf' if enabled else '#ffce87')
+        self.l_state.configure(text='●  自动翻译已开启' if enabled else '●  自动翻译已暂停',
+                               fg='#007E78' if enabled else '#B34A22')
 
     def _translate(self, action):
         if self._closed or not self.on_translate:
@@ -1817,6 +1565,7 @@ class HomeDialog:
         error = self.on_translate(action, source, target)
         if error:
             self.l_error.config(text=error)
+            self.l_error.lift()
         else:
             self.close()
 
@@ -1825,15 +1574,21 @@ class HomeDialog:
             return
         source = self.v_source.get()
         target = self.v_target.get()
+        auto = source == AUTO_LANG
+        example = ('English' if target != 'English' else '简体中文') if auto else source
+        self.example_source.config(text=HELLO.get(example, example))
+        self.example_target.config(text=HELLO.get(target, target))
+        self.swap.config(text='→' if auto else '⇄', fg='#6A898F' if auto else '#007E78',
+                         cursor='arrow' if auto else 'hand2', takefocus=not auto)
         if source == target:
             self.l_error.config(text='原文语言和译文语言不能相同，请换一个。')
+            self.l_error.lift()
         else:
             self.l_error.config(text='')
-            if source == AUTO_LANG:
-                text = '选「自动识别」：鼠标停在哪国文字上，就按那种语言翻译成「%s」。' % target
-            else:
-                text = '只翻译「%s」的段落，并翻译成「%s」；其他语言会跳过。' % (source, target)
+            text = ('自动识别原文语言，翻译为%s。' % target if auto else
+                    '仅翻译「%s」段落，其他语言将跳过。' % source)
             self.l_hint.config(text=text)
+            self.l_hint.lift()
         try:
             state = 'disabled' if source == target else 'normal'
             self.b_start.config(state=state)
@@ -1851,17 +1606,14 @@ class HomeDialog:
         configured = self.data.get("provider") == "ollama" or bool(api_key or has_custom_headers(headers))
         if configured:
             models = model_candidates(self.data)
-            model_text = ' / '.join(models[:3])
-            if len(models) > 3:
-                model_text += ' 等 %d 个' % len(models)
-            text = '接口：已配置  ·  模型：%s' % model_text
-            base = str(self.data.get('api_base') or '').strip()
-            if base:
-                text += '\n接口地址：%s' % base
-            color = '#1a7f37'
+            model = models[0] if models else ''
+            if len(model) > 24:
+                model = model[:23] + '…'
+            text = '翻译服务已配置' + ('  ·  ' + model if model else '')
+            color = '#007E78'
         else:
-            text = '接口：还没有配置。点下面「接口设置…」填写接口地址、API Key 并获取模型。'
-            color = '#b42318'
+            text = '尚未配置翻译服务，请先设置接口和模型'
+            color = '#B34A22'
         self.l_api.config(text=text, fg=color)
 
     def refresh_from_settings(self):
@@ -1941,6 +1693,7 @@ class HistoryDialog:
         self.win.attributes('-topmost', True)
         self.win.protocol('WM_DELETE_WINDOW', self.close)
         self._build()
+        apply_dialog_style(self.win)
         self._refresh_history()
         self._refresh_vocab()
         self.win.update_idletasks()
@@ -2023,7 +1776,7 @@ class HistoryDialog:
             trans = str(e.get('translation', '')).replace('\n', ' ')
             self._history_items.append(e)
             self.lb_history.insert('end', '%s  |  %s → %s' % (e.get('time', ''), source[:40], trans[:40]))
-        self.l_status.config(text='翻译历史 %d 条' % len(self._history_items))
+        self._status('翻译历史 %d 条    ·    生词本 %d 条' % (len(self._history_items), len(self._vocab_items)))
 
     def _refresh_vocab(self):
         self.lb_vocab.delete(0, 'end')
@@ -2036,7 +1789,7 @@ class HistoryDialog:
             expl = str(e.get('explanation', '')).replace('\n', ' ')
             self._vocab_items.append(e)
             self.lb_vocab.insert('end', '%s — %s' % (e.get('word', ''), expl[:60]))
-        self.l_status.config(text='生词本 %d 条' % len(self._vocab_items))
+        self._status('翻译历史 %d 条    ·    生词本 %d 条' % (len(self._history_items), len(self._vocab_items)))
 
     def _copy_history(self):
         sel = self.lb_history.curselection()

@@ -309,9 +309,12 @@ class TranslationCache:
             self._items[key] = value
             if model:
                 self._models[key] = str(model)
+            else:
+                self._models.pop(key, None)
             self._items.move_to_end(key)
             while len(self._items) > self.capacity:
-                self._items.popitem(last=False)
+                evicted_key, _ = self._items.popitem(last=False)
+                self._models.pop(evicted_key, None)
             self._dirty += 1
             due = self.persist and self._dirty >= 20
         if due:                              # 攒够一批再落盘（不能抱着锁去写文件）

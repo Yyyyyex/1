@@ -4,6 +4,8 @@ import ctypes
 import ctypes.wintypes as wt
 import logging
 import threading
+
+from winapi import VK_F7, VK_F8
 from ctypes import POINTER, WINFUNCTYPE, byref, c_int, c_void_p
 
 log = logging.getLogger("transbubble")
@@ -35,19 +37,11 @@ CMD_QUIT = 1050
 MOD_ALT = 0x0001
 MOD_CONTROL = 0x0002
 MOD_SHIFT = 0x0004
-MOD_WIN = 0x0008
 MOD_NOREPEAT = 0x4000
 VK_P = 0x50
 VK_R = 0x52
 VK_S = 0x53
 VK_T = 0x54
-VK_F9 = 0x78
-VK_F10 = 0x79
-VK_F11 = 0x7A
-VK_F12 = 0x7B
-VK_F6 = 0x75
-VK_F7 = 0x76
-VK_F8 = 0x77
 HOTKEYS = {
     1: (MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_P, CMD_TOGGLE),
     2: (MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_S, CMD_SETTINGS),
@@ -60,24 +54,13 @@ HOTKEY_LABELS = {
     3: "Ctrl+Alt+T",
     4: "Ctrl+Alt+R",
 }
-# 主热键被别的程序占用时依次尝试的备用组合：id → [(修饰键, 虚拟键, 显示名), ...]
+# 暂停和设置优先回退到双键；四键组合只作最后备用。
 HOTKEY_FALLBACKS = {
-    1: [(MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_P, "Ctrl+Alt+Shift+P"),
-        (MOD_CONTROL | MOD_ALT | MOD_WIN | MOD_NOREPEAT, VK_P, "Ctrl+Alt+Win+P")],
-    2: [(MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_S, "Ctrl+Alt+Shift+S"),
-        (MOD_CONTROL | MOD_ALT | MOD_WIN | MOD_NOREPEAT, VK_S, "Ctrl+Alt+Win+S")],
-    3: [(MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_T, "Ctrl+Alt+Shift+T"),
-        (MOD_CONTROL | MOD_ALT | MOD_WIN | MOD_NOREPEAT, VK_T, "Ctrl+Alt+Win+T")],
-    4: [(MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_R, "Ctrl+Alt+Shift+R"),
-        (MOD_CONTROL | MOD_ALT | MOD_WIN | MOD_NOREPEAT, VK_R, "Ctrl+Alt+Win+R")],
+    hk_id: [(mods | MOD_SHIFT, vk, f"Ctrl+Alt+Shift+{chr(vk)}")]
+    for hk_id, (mods, vk, _cmd) in HOTKEYS.items()
 }
-# 实机备用组合避开常见软件对字母组合的拦截，测试钩子继续使用 HOTKEY_FALLBACKS。
-HOTKEY_REAL_FALLBACKS = {
-    1: [(MOD_NOREPEAT, VK_F8, "F8")],
-    2: [(MOD_NOREPEAT, VK_F10, "F10")],
-    3: [(MOD_NOREPEAT, VK_F6, "F6")],
-    4: [(MOD_NOREPEAT, VK_F7, "F7")],
-}
+HOTKEY_FALLBACKS[1].insert(0, (MOD_CONTROL | MOD_NOREPEAT, VK_F8, "Ctrl+F8"))
+HOTKEY_FALLBACKS[2].insert(0, (MOD_CONTROL | MOD_NOREPEAT, VK_F7, "Ctrl+F7"))
 register_hook = None   # 测试钩子：(hwnd, hk_id, mods, vk) -> bool
 # 实际生效的组合名：注册时若主热键被占用会改成备用组合，界面从这里读（空串 = 没注册上）
 EFFECTIVE_LABELS = dict(HOTKEY_LABELS)
@@ -130,6 +113,8 @@ user32.DefWindowProcW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
 user32.DefWindowProcW.restype = LRESULT
 user32.RegisterClassExW.argtypes = [POINTER(WNDCLASSEXW)]
 user32.RegisterClassExW.restype = wt.ATOM
+user32.UnregisterClassW.argtypes = [wt.LPCWSTR, wt.HINSTANCE]
+user32.UnregisterClassW.restype = wt.BOOL
 user32.CreateWindowExW.argtypes = [
     wt.DWORD, wt.LPCWSTR, wt.LPCWSTR, wt.DWORD, c_int, c_int, c_int, c_int, wt.HWND,
     wt.HMENU, wt.HINSTANCE, c_void_p]
@@ -192,10 +177,13 @@ class Tray:
         self.hotkeys_enabled = bool(hotkeys_enabled)
         self._hotkeys = []            # 已成功注册的热键 id
         self.hotkey_errors = []       # 注册失败的热键说明（供主程序提示）
-        self.hotkey_labels = dict(HOTKEY_LABELS)   # id → 实际生效的组合名
+        self.hotkey_labels = {}       # id → 实际生效的组合名
 
     # ------------------------------------------------------------ 生命周期 --
     def start(self):
+        if self._thread and self._thread.is_alive():
+            return
+        self._ready.clear()
         self._thread = threading.Thread(target=self._run, daemon=True, name="tray")
         self._thread.start()
         self._ready.wait(5)
@@ -203,6 +191,9 @@ class Tray:
     def stop(self):
         if self._hwnd:
             user32.PostMessageW(self._hwnd, WM_CLOSE, 0, 0)
+        thread = getattr(self, "_thread", None)
+        if thread and thread is not threading.current_thread():
+            thread.join(timeout=0.5)  # 退出前给托盘线程留出注销热键的时间
 
     def _run(self):
         hinst = kernel32.GetModuleHandleW(None)
@@ -212,52 +203,60 @@ class Tray:
         wc.lpfnWndProc = self._wndproc
         wc.hInstance = hinst
         wc.lpszClassName = "TransBubbleTrayWnd"
-        user32.RegisterClassExW(byref(wc))
-        self._hwnd = user32.CreateWindowExW(
-            0, "TransBubbleTrayWnd", "TransBubble", 0, 0, 0, 0, 0, None, None, hinst, None)
-        if not self._hwnd:
-            log.error("创建托盘窗口失败：%s", ctypes.get_last_error())
+        registered = user32.RegisterClassExW(byref(wc))
+        try:
+            if not registered:
+                log.error("注册托盘窗口类失败：%s", ctypes.get_last_error())
+                return
+            self._hwnd = user32.CreateWindowExW(
+                0, wc.lpszClassName, "TransBubble", 0, 0, 0, 0, 0, None, None, hinst, None)
+            if not self._hwnd:
+                log.error("创建托盘窗口失败：%s", ctypes.get_last_error())
+                return
+            self._taskbar_created = user32.RegisterWindowMessageW("TaskbarCreated")
+            self._add_icon()
+            if self.hotkeys_enabled:
+                self._register_hotkeys()
             self._ready.set()
-            return
-        self._taskbar_created = user32.RegisterWindowMessageW("TaskbarCreated")
-        self._add_icon()
-        if self.hotkeys_enabled:
-            self._register_hotkeys()
-        else:
-            self.hotkey_labels = {}
-        self._ready.set()
-        msg = wt.MSG()
-        while user32.GetMessageW(byref(msg), None, 0, 0) > 0:
-            user32.TranslateMessage(byref(msg))
-            user32.DispatchMessageW(byref(msg))
-        self._unregister_hotkeys()
+            msg = wt.MSG()
+            while user32.GetMessageW(byref(msg), None, 0, 0) > 0:
+                user32.TranslateMessage(byref(msg))
+                user32.DispatchMessageW(byref(msg))
+        finally:
+            self._unregister_hotkeys()
+            if self._hwnd:
+                self._delete_icon()
+                user32.DestroyWindow(self._hwnd)
+                self._hwnd = None
+            if registered:
+                # 避免同进程重启托盘时复用上一次的窗口回调。
+                user32.UnregisterClassW(wc.lpszClassName, hinst)
+            self._ready.set()
 
     # ---------------------------------------------------------- 全局热键 ----
     def _register_hotkeys(self):
-        """注册全局热键；被别的程序占用时先试备用组合，都失败才记录，不影响其它功能。"""
+        """实机和测试钩子使用同一组候选键。各命令独立回退，不依赖残留的错误码。"""
+        if self._hotkeys:
+            self._unregister_hotkeys()
+        self.hotkey_errors = []
+        labels = {}
         for hk_id, (mods, vk, _cmd) in HOTKEYS.items():
-            label = HOTKEY_LABELS.get(hk_id, str(hk_id))
+            label = HOTKEY_LABELS[hk_id]
             if self._try_hotkey(hk_id, mods, vk):
+                labels[hk_id] = label
                 continue
-            err = ctypes.get_last_error()
-            log.warning("全局热键 %s 注册失败（可能已被其它程序占用）：%s", label, err)
-            # Settings and clipboard shortcuts use fallbacks on the real Win32
-            # conflict code. The test hook deliberately leaves last-error empty.
-            fallback_table = HOTKEY_FALLBACKS if register_hook is not None else HOTKEY_REAL_FALLBACKS
-            fallbacks = fallback_table.get(hk_id, ())
-            if hk_id in (2, 3) and err != 1409:
-                fallbacks = ()
-            for f_mods, f_vk, f_label in fallbacks:
+            log.warning("全局热键 %s 注册失败，错误码 %s", label, ctypes.get_last_error())
+            for f_mods, f_vk, f_label in HOTKEY_FALLBACKS.get(hk_id, ()):
                 if self._try_hotkey(hk_id, f_mods, f_vk):
-                    self.hotkey_labels[hk_id] = f_label
+                    labels[hk_id] = f_label
                     log.warning("已改用备用热键 %s", f_label)
                     break
+                log.warning("备用热键 %s 注册失败，错误码 %s", f_label, ctypes.get_last_error())
             else:
                 self.hotkey_errors.append(label)
-                self.hotkey_labels[hk_id] = ""
-                continue
-        EFFECTIVE_LABELS.clear()
-        EFFECTIVE_LABELS.update(self.hotkey_labels)
+                labels[hk_id] = ""
+        self.hotkey_labels = labels
+        EFFECTIVE_LABELS.update(labels)
 
     def _try_hotkey(self, hk_id, mods, vk):
         if register_hook is not None:
@@ -270,13 +269,17 @@ class Tray:
 
     def _unregister_hotkeys(self):
         for hk_id in self._hotkeys:
-            user32.UnregisterHotKey(self._hwnd, hk_id)
+            if not user32.UnregisterHotKey(self._hwnd, hk_id):
+                log.warning("注销热键 %s 失败，错误码 %s", hk_id, ctypes.get_last_error())
         self._hotkeys = []
+        self.hotkey_labels = {}
+        if getattr(self, "hotkeys_enabled", True):
+            EFFECTIVE_LABELS.clear()
 
     def _on_message(self, hwnd, msg, wparam, lparam):
         if msg == WM_HOTKEY:
             entry = HOTKEYS.get(int(wparam))
-            if entry:
+            if entry and int(wparam) in getattr(self, "_hotkeys", HOTKEYS):
                 self._on_event(entry[2])
             return 0
         if msg == TRAY_MSG:
@@ -295,6 +298,7 @@ class Tray:
             user32.DestroyWindow(hwnd)
             return 0
         if msg == 0x0002:                            # WM_DESTROY
+            self._hwnd = None
             user32.PostQuitMessage(0)
             return 0
         return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -366,7 +370,7 @@ class Tray:
             if not getattr(self, "hotkeys_enabled", True):
                 return ""
             label = self.hotkey_labels.get(hk_id, "")
-            return "（%s）" % label if label else ""
+            return "（%s）" % label if label else "（快捷键未生效）"
 
         item(hmenu, CMD_TOGGLE, ("恢复翻译" if st.get("paused") else "暂停翻译") + hk(1))
         item(hmenu, CMD_TRANSLATE_CLIP, "翻译剪贴板/选中文字" + hk(3))

@@ -1,7 +1,9 @@
 # -*- coding: utf-8 -*-
 """气泡、段落高亮、原文按钮、随行小圆点、单词解释气泡：全部是用位图绘制的置顶小窗口。"""
 import logging
+import math
 import re
+import time
 from functools import lru_cache
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
@@ -10,10 +12,11 @@ import winapi
 
 log = logging.getLogger("transbubble")
 
-MINT = (88, 101, 242)             # 主强调色，和主页保持一致
-INK = (31, 38, 51)
-GRAY = (102, 112, 133)
-LIGHT = (228, 231, 240)
+MINT = (0, 126, 120)
+SUN = (255, 135, 91)
+INK = (16, 45, 64)
+GRAY = (80, 105, 118)
+LIGHT = (205, 226, 225)
 RED = (207, 34, 46)
 
 MAX_CARD_W = 430          # 段落气泡默认最大宽度（96 dpi 下的像素）
@@ -40,16 +43,16 @@ BOLD_FONT_FAMILY_FILES = {
 THEMES = {
     "light": {
         "card": (255, 255, 255, 253), "border": LIGHT, "text": INK, "muted": GRAY,
-        "line": LIGHT, "error": RED,
-        "btn_fill": (246, 248, 250, 255), "btn_outline": LIGHT, "btn_text": GRAY,
-        "source_fill": (248, 250, 252, 255), "translation_fill": (244, 245, 255, 255),
+        "line": LIGHT, "error": RED, "accent": MINT,
+        "btn_fill": (242, 247, 248, 255), "btn_text": (49, 83, 99),
+        "source_fill": (244, 248, 249, 255), "tint": (228, 246, 242, 255),
     },
     "dark": {
-        "card": (32, 36, 42, 253), "border": (62, 70, 80), "text": (228, 232, 237),
-        "muted": (160, 170, 180), "line": (62, 70, 80), "error": (248, 113, 113),
-        "btn_fill": (48, 54, 62, 255), "btn_outline": (80, 88, 98),
-        "btn_text": (200, 208, 216),
-        "source_fill": (39, 45, 54, 255), "translation_fill": (43, 50, 83, 255),
+        "card": (16, 39, 55, 253), "border": (61, 92, 104), "text": (238, 248, 249),
+        "muted": (166, 193, 202), "line": (56, 84, 97), "error": (255, 153, 132),
+        "accent": (104, 224, 203), "btn_text": (213, 231, 237),
+        "btn_fill": (35, 62, 78, 255), "source_fill": (25, 50, 66, 255),
+        "tint": (22, 76, 80, 255),
     },
 }
 APPEARANCE = {"theme": "light", "font_family": "微软雅黑", "width": MAX_CARD_W, "side": "auto"}
@@ -252,64 +255,99 @@ def _supersampled(size, scale, draw_fn):
 
 
 @lru_cache(maxsize=48)
-def _card_bg(width, height, margin, dpi, theme=None):
-    theme = theme if theme in THEMES else _theme()
-    colors = THEMES[theme]
-    radius = max(4, round(12 * dpi / 96))
+def _card_bg(width, height, margin, dpi, theme=None, tail=0):
+    """tail 的绝对值为尖角横坐标，正值向上，负值向下。"""
+    theme = theme or _theme()
+    s = dpi / 96
+    light = theme == 'light'
     size = (width + 2 * margin, height + 2 * margin)
+    edge = '#85CCC5' if light else '#288597'
+    top, bottom = ('#FFFFFF', '#E7F8F6') if light else ('#183949', '#102633')
 
-    def draw_shadow(d, k):
-        m, w, h = margin * k, width * k, height * k
-        d.rounded_rectangle((m, m + 2 * k, m + w, m + h + 2 * k), radius=radius * k,
-                            fill=(0, 0, 0, 64))
+    def outline(d, k):
+        m, w, h, u = margin*k, width*k, height*k, s*k
+        d.rounded_rectangle((m, m, m+w-1, m+h-1), round(21*u), 'white', edge, width=k)
+        if tail:
+            x = m + abs(tail)*k
+            y, v = (m, u) if tail > 0 else (m+h-1, -u)
+            # 两段曲线让尖角自然并入圆弧边框。
+            points = []
+            for sign in (-1, 1):
+                for i in (range(13) if sign < 0 else range(12, -1, -1)):
+                    t = i/12
+                    points.append((x + sign*13*u*(1-t), y - v*10*t*t))
+            d.polygon(points, fill='white')
+            d.line(points, edge, width=k, joint='curve')
 
-    def draw_card(d, k):
-        m, w, h = margin * k, width * k, height * k
-        d.rounded_rectangle((m, m, m + w - k, m + h - k), radius=radius * k,
-                            fill=colors["card"], outline=colors["border"] + (255,), width=k)
-
-    shadow = _supersampled(size, 3, draw_shadow)
-    shadow = shadow.filter(ImageFilter.GaussianBlur(max(1.0, 5 * dpi / 96)))
-    return Image.alpha_composite(shadow, _supersampled(size, 3, draw_card))
+    rim = _supersampled(size, 3, outline)
+    mask = rim.getchannel('A')
+    fill = Image.new('RGB', (1, 2))
+    fill.paste(top, (0, 0, 1, 1))
+    fill.paste(bottom, (0, 1, 1, 2))
+    body = fill.resize(size, Image.Resampling.BILINEAR)
+    body = Image.composite(body, rim.convert('RGB'), rim.getchannel('R'))
+    body.putalpha(mask)
+    shadow = Image.new('RGBA', size, INK if light else 'black')
+    shadow.putalpha(mask.filter(ImageFilter.GaussianBlur(6*s)).point(
+        lambda a: a * (.20 if light else .42)))
+    result = Image.new('RGBA', size)
+    result.alpha_composite(shadow, (0, round(3*s)))
+    result.alpha_composite(body)
+    return result
 
 
 @lru_cache(maxsize=128)
-def render_button(active, dpi, label="原文", theme=None, family=None):
-    """气泡上的小按钮（"原文" / "复制" / "复制原文" / "重试" / "换模型"）。active=True 表示激活态。"""
-    s = dpi / 96.0
-    theme = theme if theme in THEMES else _theme()
+def render_button(active, dpi, label="原文", theme=None, family=None, hover=False):
+    """图标保留完整点击区域，副操作不再使用文字底板。"""
+    theme = theme or _theme()
     colors = THEMES[theme]
-    w, h, m = button_size(label, dpi, family) + (2,)
-    font = get_font(round(11 * dpi / 72), family=family)
-    if active:
-        fill, outline, color = MINT + (255,), MINT + (255,), (255, 255, 255, 255)
-    else:
-        fill = colors["btn_fill"]
-        outline = colors["btn_outline"] + (255,)
-        color = colors["btn_text"] + (255,)
+    w, h = button_size(label, dpi, family)
+    m = 1
+    ink = colors['accent'] if active or hover or label == '复制' else colors['muted']
+    if not hover and not active and label in ('换模型', '重试', '复制原文'):
+        ink += (175,)
 
     def draw(d, k):
-        d.rounded_rectangle((m * k, m * k, (m + w) * k - k, (m + h) * k - k),
-                            radius=round(11 * s) * k, fill=fill, outline=outline, width=k)
+        u = h*k/28
+        def xy(*args):
+            return tuple(round(m*k+i*u + (0 if n%2 else (w-h)*k/2)) for n,i in enumerate(args))
+        weight = max(2, round(1.55*u))
+        def line(*args):
+            d.line(xy(*args), fill=ink, width=weight, joint='curve')
+        def box(*args):
+            d.rounded_rectangle(xy(*args), radius=round(2*u), outline=ink, width=weight)
 
-    img = _supersampled((w + 2 * m, h + 2 * m), 3, draw)
-    d = ImageDraw.Draw(img)
-    d.text((m + w / 2, m + h / 2), label, font=font, fill=color, anchor="mm")
-    return img, m
+        fill = colors['tint'] if hover or active else (0, 0, 0, 1)
+        d.rounded_rectangle((m*k, m*k, (m+w)*k-1, (m+h)*k-1), radius=h*k//2, fill=fill)
+        if label == '换模型':
+            line(6,12, 14,7, 22,12, 14,16, 6,12)
+            line(6,16, 14,21, 22,16)
+        elif label == '重试':
+            d.arc(xy(7,7,21,21), 10, 310, fill=ink, width=weight)
+            line(19,6, 19,10, 15,10)
+        elif label == '复制原文':
+            box(7,7,21,22)
+            d.rounded_rectangle(xy(10,5,18,10), radius=round(u), fill=ink)
+            line(10,14,18,14)
+            line(10,17,16,17)
+        elif label == '已复制':
+            line(6,14,12,20,22,8)
+        elif label == '复制':
+            box(10,10,22,22)
+            line(7,17,6,17,6,6,17,6,17,7)
+        else:
+            line(6,20,6,8,11,8,14,10,17,8,22,8,22,20,17,20,14,22,11,20,6,20)
+            line(14,10,14,22)
+    return _supersampled((w+2*m, h+2*m), 4, draw), m
 
 
 def button_size(label, dpi, family=None):
-    """按钮的 (宽, 高)：文字长的按钮自动加宽。"""
-    s = dpi / 96.0
-    h = round(24 * s)
-    font = get_font(round(11 * dpi / 72), family=family)
-    text_w = int(get_measure(font).width(label))
-    return max(round(50 * s), text_w + round(18 * s)), h
+    side = round(28*dpi/96)
+    return (round(34*dpi/96) if label == "已复制" else side), side
 
 
-def render_copy_button(active, dpi, theme=None, family=None):
-    """气泡上的"复制"按钮；刚复制完显示"已复制"（active=True）。"""
-    return render_button(bool(active), dpi, "已复制" if active else "复制", theme, family)
+def render_copy_button(active, dpi, theme=None, family=None, hover=False):
+    return render_button(bool(active), dpi, "已复制" if active else "复制", theme, family, hover)
 
 
 @lru_cache(maxsize=6)
@@ -319,7 +357,7 @@ def render_highlight(w, h, dpi):
 
     def draw(d, k):
         d.rounded_rectangle((m * k, m * k, (m + w) * k - k, (m + h) * k - k),
-                            radius=max(2, round(6 * s)) * k, fill=MINT + (34,),
+                            radius=max(2, round(6 * s)) * k, fill=MINT + (23,),
                             outline=MINT + (120,), width=k)
 
     return _supersampled((w + 2 * m, h + 2 * m), 2, draw), m
@@ -328,103 +366,193 @@ def render_highlight(w, h, dpi):
 @lru_cache(maxsize=4)
 def render_dot(dpi):
     s = dpi / 96.0
-    r, m = max(3, round(5 * s)), 2
+    r, m = max(4, round(6 * s)), 2
 
     def draw(d, k):
-        d.ellipse((m * k, m * k, (m + 2 * r) * k, (m + 2 * r) * k), fill=MINT + (200,),
-                  outline=(255, 255, 255, 230), width=k)
+        c, radius = (m + r) * k, r * k
+        d.ellipse((c - radius, c - radius, c + radius, c + radius), fill=MINT,
+                  outline=(255, 255, 255, 245), width=round(k * s))
+        inner = round(radius * .42)
+        d.ellipse((c - inner, c - inner, c + inner, c + inner), fill=SUN)
 
     return _supersampled((2 * r + 2 * m, 2 * r + 2 * m), 4, draw), m
 
 
-def render_card(text, original, status, error, font_px, max_h, dpi, theme=None, family=None):
-    """画气泡。返回 (图片, 阴影边距, (宽, 高), 按钮位置字典)。
+@lru_cache(maxsize=24)
+def _bubble_mark(size, accent):
+    """与主页相同的气泡和状态点。"""
+    def draw(d, k):
+        unit = size * k / 20
+        def coords(*values):
+            return tuple(round(v * unit) for v in values)
+        d.rounded_rectangle(coords(1, 3, 16, 15), radius=round(4*unit), fill=accent)
+        d.polygon(coords(4, 13, 4, 19, 11, 13), fill=accent)
+        d.ellipse(coords(13, 0, 19, 6), fill=SUN)
+    return _supersampled((size, size), 4, draw)
 
-    按钮位置：{"original", "copy", "copy_original", "retry", "alt"}，坐标相对图片左上角。
-    """
-    s = dpi / 96.0
-    theme = theme if theme in THEMES else _theme()
-    family = family or _family()
+
+def _motion_age(state, now):
+    """连续流式输出只触发一次完成动效，按时间计算动画以免慢帧堆积。"""
+    age = max(0., now - state['born'])
+    ready = state.get('ready')
+    if ready is None:
+        return age, None
+    return age, max(0., now - ready)
+
+
+def _float_offset(age, result_age):
+    # 先从下方浮起，再在译文出现时做一次短促的回弹。
+    if age < .46:
+        p = age/.46
+        return 19*(1-p)**2*math.cos(2*math.pi*p)
+    if result_age is not None and result_age < .48:
+        p = result_age/.48
+        return 10*math.sin(2*math.pi*p)*(1-p)
+    return 0.
+
+
+@lru_cache(maxsize=128)
+def _bead(radius, color):
+    """带弧形反光的小泡，运动时只需移动缓存的图像。"""
+    size = radius*2+2
+    def draw(d, k):
+        d.ellipse((k,k,(size-1)*k,(size-1)*k), color, '#FFFFFF', width=k)
+        edge = round((1 + radius*.32)*k)
+        d.arc((edge,edge,size*k-edge,size*k-edge), 192,270,'white',width=max(k,radius*k//4))
+    return _supersampled((size,size), 3, draw)
+
+
+@lru_cache(maxsize=96)
+def _corner_cluster(dpi, frame):
+    """只在气泡刚出现及收到译文时摆动右上角的装饰，阅读时保持静止。"""
+    s = dpi/96
+    p = frame/32
+    def draw(d, k):
+        u = s*k
+        for i, (dx, dy, radius, color, border) in enumerate((
+                (-10, 6, 9, '#8FE4DA', '#42BDAF'),
+                (2, 19, 4, '#C4F4EC', '#64CABF'),
+                (3, -4, 3, '#FFAD83', '#FF9064'))):
+            wave = math.sin(p*math.pi)*math.sin(2*math.tau*p - i*1.8)
+            cx = (24+dx+wave*(1+i))*u
+            cy = (16+dy-wave*(3+i))*u
+            r = radius*u*(1+.12*wave)
+            d.ellipse((cx-r,cy-r,cx+r,cy+r), color, border, width=k)
+            d.arc((cx-r*.73,cy-r*.73,cx+r*.73,cy+r*.73),
+                  192,274,'white',width=max(k,round(.2*r)))
+            d.ellipse((cx+.2*r,cy+.2*r,cx+.5*r,cy+.5*r), 'white')
+    return _supersampled((round(40*s),round(48*s)), 3, draw)
+
+
+def _pearls(img, width, margin, s, age, result_age, loading):
+    def pearl(x, y, radius, color, alpha=1.):
+        bead = _bead(max(2, round(radius*s)), color)
+        if alpha < 1:
+            bead = bead.copy()
+            bead.putalpha(bead.getchannel('A').point(lambda a: a*alpha))
+        img.alpha_composite(bead, (round(margin+x-bead.width/2), round(margin+y-bead.height/2)))
+
+    elapsed = age if result_age is None else result_age
+    frame = round(32*elapsed/1.38) if (loading or result_age is not None) and elapsed < 1.38 else 0
+    img.alpha_composite(_corner_cluster(round(96*s), frame%32), (margin+width-round(24*s),0))
+
+    if loading:
+        for i, color in enumerate(('#008D86', '#3ABFB2', '#FF9362')):
+            wave = (.5+.5*math.cos(age*math.tau/1.08 - i*1.22))**2
+            pearl((26+i*19)*s, (32-11*wave)*s, 6+3*wave, color)
+    if result_age is None or result_age >= 1.4:
+        return
+    # 译文抵达时，沿右侧轮廓放出一串上浮的小泡，避开文字区域。
+    for i, color in enumerate(('#23BEB1','#FF9362','#7CDACC','#009D96','#7CDACC')):
+        t = (result_age - i*.14)/.82
+        if 0 <= t < 1:
+            wave = math.sin(t*math.pi)
+            x = width + s*(2 + (-1)**i*6*wave + 2*math.sin(t*math.tau))
+            y = s*(72-78*t)
+            pearl(x, y, (7 if i%2 == 0 else 5)*wave, color, min(1.,wave*2))
+
+
+def render_card(text, original, status, error, font_px, max_h, dpi, theme=None, family=None,
+                side='below', pointer=None, hover=None, age=0., result_age=None, max_width=None):
+    """译文、可选原文和工具栏。返回图像、外边距、尺寸与工具图标位置。"""
+    s = dpi/96
+    theme, family = theme or _theme(), family or _family()
     colors = THEMES[theme]
-    pad, gap = round(14 * s), round(8 * s)
-    max_w = round(APPEARANCE["width"] * s)
-    content_w = max_w - 2 * pad
-    f_main = get_font(font_px, family=family)
-    f_small = get_font(round(font_px * 0.82), family=family)
-    m_main, m_small = get_measure(f_main), get_measure(f_small)
-    line_h = round(font_px * 1.6)
-    small_h = round(font_px * 0.82 * 1.55)
-    btn_gap = round(6 * s)
-    btn_w, btn_h = button_size("原文", dpi, family)
-    copy_w, _ = button_size("已复制", dpi, family)
-    copy_src_w, _ = button_size("复制原文", dpi, family)
-    retry_w, _ = button_size("重试", dpi, family)
-    alt_w, _ = button_size("换模型", dpi, family)
-    buttons_w = btn_w + copy_w + copy_src_w + retry_w + alt_w + btn_gap * 4
-    header_h = small_h + round(4 * s) + btn_h
-
-    o_lines = wrap_text(original, m_small, content_w) if original else []
-    if len(o_lines) > 6:
-        o_lines = o_lines[:6]
-        o_lines[-1] = m_small.fit(o_lines[-1] + " …", content_w)
-    orig_h = len(o_lines) * small_h + gap + 1 + gap if o_lines else 0
-
-    if not text and not error:
-        text = "…"                               # 译文还没到：占个位
-    t_lines = wrap_text(text, m_main, content_w)
-    room = max_h - 2 * pad - header_h - gap - orig_h
-    max_lines = max(3, room // line_h)
-    if len(t_lines) > max_lines:
-        t_lines = t_lines[:max_lines]
-        t_lines[-1] = m_main.fit(t_lines[-1] + " …", content_w)
-
-    status = m_small.fit(status, content_w)
-    inner = max([m_main.width(ln) for ln in t_lines] + [m_small.width(ln) for ln in o_lines]
-                + [m_small.width(status), buttons_w, round(170 * s)])
-    width = min(max_w, max(int(inner) + 2 * pad + 1, buttons_w + 2 * pad + 1))
-    height = pad + header_h + gap + orig_h + len(t_lines) * line_h + pad
-
-    margin = round(12 * s)
-    img = _card_bg(width, height, margin, dpi, theme).copy()
+    pad, gap = round(18*s), round(8*s)
+    max_w = round((max_width or APPEARANCE['width'])*s)
+    content_w = max_w - 2*pad
+    main = get_font(font_px, bold=True, family=family)
+    small = get_font(round(font_px*.82), family=family)
+    meta = get_font(round(12*s), family=family)
+    mm, sm = get_measure(main), get_measure(small)
+    line_h, small_h = round(font_px*1.65), round(font_px*1.32)
+    btn, btn_h = button_size("原文", dpi, family)
+    copied_w = button_size('已复制', dpi, family)[0]
+    tools_w = 4*btn + copied_w + 4*round(2*s)
+    foot = btn_h + 2*gap
+    body = status if error and not text else text
+    loading = not text and not error
+    if loading:
+        body = '正在翻译' if age < 5 else '等待接口响应'
+    elif not body:
+        body = '翻译失败'
+    indent = round(59*s) if loading else 0
+    lines = wrap_text(body, mm, content_w-indent) or ['']
+    source = wrap_text(original, sm, content_w) if original else []
+    available = max_h - foot - pad
+    # 窄屏优先给正文留空间，再展示附加原文。
+    def limit(rows, count, measure):
+        if count <= 0:
+            return []
+        if len(rows) > count:
+            rows = rows[:count]
+            rows[-1] = measure.fit(rows[-1] + ' …', content_w)
+        return rows
+    source = limit(source, min(6, (available - min(3, len(lines))*line_h - gap)//small_h), sm)
+    source_h = len(source)*small_h + gap if source else 0
+    lines = limit(lines, max(1, (available-source_h)//line_h), mm)
+    inner = max([mm.width(t)+indent for t in lines] + [sm.width(t) for t in source]
+                + [tools_w + round(95*s)])
+    width = min(max_w, int(inner)+1+2*pad)
+    height = pad + line_h*len(lines) + source_h + foot
+    margin = round(16*s)
+    safe = round(36*s)
+    tail = min(width-safe, max(safe, pointer if pointer is not None else safe))
+    if side == 'above':
+        tail = -tail
+    img = _card_bg(width, height, margin, dpi, theme, tail).copy()
     d = ImageDraw.Draw(img)
-    x0 = margin + pad
-    y = margin + pad
-    d.text((x0, y), status, font=f_small,
-           fill=(colors["error"] if error else colors["muted"]) + (255,))
-    btn_y = y + small_h + round(4 * s)
-    y = btn_y + btn_h + gap
-    content_right = margin + width - pad
-    if o_lines:
-        d.rounded_rectangle((x0 - round(6 * s), y - round(5 * s),
-                             content_right + round(6 * s),
-                             y + len(o_lines) * small_h + round(5 * s)),
-                            radius=round(7 * s), fill=colors["source_fill"])
-    for ln in o_lines:
-        d.text((x0, y), ln, font=f_small, fill=colors["muted"] + (255,))
-        y += small_h
-    if o_lines:
-        d.line((x0, y, margin + width - pad, y), fill=colors["line"] + (255,))
-        y += 1 + gap
-    if t_lines:
-        d.rounded_rectangle((x0 - round(6 * s), y - round(5 * s),
-                             content_right + round(6 * s),
-                             y + len(t_lines) * line_h + round(5 * s)),
-                            radius=round(7 * s),
-                            fill=(colors["source_fill"] if error else colors["translation_fill"]))
-    for ln in t_lines:
-        d.text((x0, y), ln, font=f_main, fill=colors["text"] + (255,))
+    x, y = margin+pad, margin+pad-gap//2
+    for ln in lines:
+        d.text((x+indent,y+line_h//2), ln, font=main, anchor='lm',
+               fill=colors['error'] if error else colors['text'])
         y += line_h
-
-    right = margin + width - round(8 * s)
-    btn_pos = (right - btn_w, btn_y)
-    copy_pos = (btn_pos[0] - btn_gap - copy_w, btn_y)
-    copy_src_pos = (copy_pos[0] - btn_gap - copy_src_w, btn_y)
-    retry_pos = (copy_src_pos[0] - btn_gap - retry_w, btn_y)
-    alt_pos = (retry_pos[0] - btn_gap - alt_w, btn_y)
-    positions = {
-        "original": btn_pos, "copy": copy_pos, "copy_original": copy_src_pos,
-        "retry": retry_pos, "alt": alt_pos,
-    }
+    if source:
+        y += gap
+        for ln in source:
+            d.text((x,y+small_h//2), ln, font=small, anchor='lm', fill=colors['muted'])
+            y += small_h
+    bottom = margin + height - gap
+    mid = bottom - btn_h//2
+    positions = {}
+    right = margin + width - round(12*s)
+    for key in ('original','copy','copy_original','retry','alt'):
+        right -= copied_w if key == 'copy' else btn
+        positions[key] = (right, bottom-btn_h)
+        right -= round(2*s)
+    default = '翻译失败' if error else ('截图识别' if '截图识别' in status else '译文')
+    if loading:
+        default = '已等待 %d 秒' % int(age) if age >= 1 else '请求中'
+    captions = {'copy': '复制译文', 'original': '隐藏原文' if original else '显示原文',
+                'retry': '重新翻译', 'alt': '切换模型', 'copy_original': '复制原文',
+                'body': default if loading else (status.removesuffix(' · 截图识别') or default)}
+    caption = captions.get(hover, default)
+    mark = round(16*s)
+    img.alpha_composite(_bubble_mark(mark, colors['accent']), (x, mid-mark//2))
+    tx = x + mark + round(5*s)
+    d.text((tx, mid), get_measure(meta).fit(caption, right-tx), font=meta, anchor='lm',
+           fill=colors['accent'] if hover else colors['muted'])
+    _pearls(img, width, margin, s, age, result_age, loading)
     return img, margin, (width, height), positions
 
 
@@ -447,9 +575,12 @@ def render_word_card(word, text, status, error, font_px, max_h, dpi, theme=None,
     m_word, m_body, m_label = get_measure(f_word), get_measure(f_body), get_measure(f_label)
     line_h = round(font_px * 0.88 * 1.6)
     word_h = round(font_px * 1.2 * 1.3)
-    label_gap = round(4 * s)
+    mark = round(18 * s)
+    label_gap = round(8 * s)
+    badge_w = round(m_label.width("音标")) + round(10 * s)
+    indent = badge_w + label_gap
 
-    # 拆成一行行：带标签的行，标签单独画成灰色；音标用能显示音标符号的字体
+    # 空字符串表示标签下的续行，保持释义左侧对齐。None 表示无标签的整行。
     body = []                      # (标签或 None, 文字, 字体)
     for raw in (text or "").splitlines():
         raw = raw.strip().lstrip("-*#• ").strip()
@@ -457,12 +588,11 @@ def render_word_card(word, text, status, error, font_px, max_h, dpi, theme=None,
             continue
         m = WORD_LABEL.match(raw)
         if m:
-            label, content = m.group(1) + "：", m.group(2).strip()
+            label, content = m.group(1), m.group(2).strip()
             font = f_ipa if m.group(1) == "音标" else f_body
             first = True
-            for ln in wrap_text(content, get_measure(font),
-                                content_w - m_label.width(label) - label_gap):
-                body.append((label if first else None, ln, font))
+            for ln in wrap_text(content, get_measure(font), content_w - indent):
+                body.append((label if first else "", ln, font))
                 first = False
         else:
             for ln in wrap_text(raw, m_body, content_w):
@@ -473,17 +603,19 @@ def render_word_card(word, text, status, error, font_px, max_h, dpi, theme=None,
     if error:
         status_lines = wrap_text(status, m_label, content_w)
     elif not body:
-        status_lines = [status]
+        status_lines = [m_label.fit(status, content_w)]
 
     room = max_h - 2 * pad - word_h - gap - len(status_lines) * line_h - (gap if status_lines else 0)
     max_lines = max(2, room // line_h)
     if len(body) > max_lines:
         body = body[:max_lines]
-        body[-1] = (body[-1][0], get_measure(body[-1][2]).fit(body[-1][1] + " …", content_w),
-                    body[-1][2])
+        lb, ln, font = body[-1]
+        available = content_w - (indent if lb is not None else 0)
+        body[-1] = (lb, get_measure(font).fit(ln + " …", available), font)
 
-    inner = max([m_word.width(word)]
-                + [get_measure(f).width(ln) + (m_label.width(lb) + label_gap if lb else 0)
+    word = m_word.fit(word, content_w - mark - label_gap)
+    inner = max([m_word.width(word) + mark + label_gap]
+                + [get_measure(f).width(ln) + (indent if lb is not None else 0)
                    for lb, ln, f in body]
                 + [m_label.width(ln) for ln in status_lines] + [round(110 * s)])
     width = min(max_w, int(inner) + 2 * pad + 1)
@@ -495,16 +627,21 @@ def render_word_card(word, text, status, error, font_px, max_h, dpi, theme=None,
     d = ImageDraw.Draw(img)
     x0 = margin + pad
     y = margin + pad
-    d.text((x0, y), word, font=f_word, fill=colors["text"] + (255,))
+    img.alpha_composite(_bubble_mark(mark, colors["accent"]), (margin + width - pad - mark,
+                                                          y + (word_h - mark) // 2))
+    d.text((x0, y + word_h // 2), word, font=f_word, anchor="lm", fill=colors["text"])
     y += word_h
-    d.line((x0, y, x0 + m_word.width(word), y), fill=MINT + (255,), width=max(1, round(2 * s)))
+    d.line((x0, y, margin + width - pad, y), fill=colors["line"], width=max(1, round(s)))
     y += gap
     for lb, ln, font in body:
-        x = x0
+        x = x0 + (indent if lb is not None else 0)
+        mid = y + line_h // 2
         if lb:
-            d.text((x, y + round(font_px * 0.1)), lb, font=f_label, fill=colors["muted"] + (255,))
-            x += m_label.width(lb) + label_gap
-        d.text((x, y), ln, font=font, fill=colors["text"] + (255,))
+            inset = round(2 * s)
+            d.rounded_rectangle((x0, y + inset, x0 + badge_w, y + line_h - inset),
+                                radius=round(5 * s), fill=colors["tint"])
+            d.text((x0 + badge_w // 2, mid), lb, anchor="mm", font=f_label, fill=colors["accent"])
+        d.text((x, mid), ln, anchor="lm", font=font, fill=colors["text"])
         y += line_h
     if status_lines:
         y += gap
@@ -563,12 +700,40 @@ class Bubble:
         }
         self._state["side"] = self._choose_side()
         self.visible = True
+        self._state.update(born=time.monotonic(), hover_at=0, frame_at=0)
         self._render()
 
-    def update(self, text, status, error=False):
-        if self._state is None:
+    def animate(self, now):
+        """使用主循环的时钟，隐藏后无需清理定时器。慢帧直接跳到当前进度。"""
+        state = self._state
+        if not state or self._destroyed:
             return
-        self._state.update(text=text, status=status, error=error)
+        age, result_age = _motion_age(state, now)
+        loading = not state['text'] and not state['error']
+        moving = age < .49 or (result_age is not None and result_age < 1.45)
+        redraw = False
+        if now >= state["hover_at"]:
+            state["hover_at"] = now + .075
+            hover = self._hover_target(*winapi.cursor_pos())
+            if hover != state.get("hover"):
+                state["hover"] = hover
+                redraw = True
+        if (moving or loading or state.get("moving")) and now >= state["frame_at"]:
+            state["frame_at"] = now + (.025 if moving else .05)
+            state["moving"] = moving
+            redraw = True
+        if redraw:
+            self._render(animation=True)
+
+    def update(self, text, status, error=False):
+        state = self._state
+        if state is None:
+            return
+        if text and not state["text"] and not error:
+            state["ready"] = time.monotonic()
+        elif not text and (state["text"] or state["error"]) and not error:
+            state.update(born=time.monotonic(), ready=None)
+        state.update(text=text, status=status, error=error)
         self._render()
 
     def update_rect(self, rect):
@@ -603,11 +768,22 @@ class Bubble:
         self._alt.hide()
         self._hl.hide()
 
+    def _hover_target(self, x, y):
+        for key, layer in (("original", self._btn), ("copy", self._copy),
+                           ("copy_original", self._copy_src), ("retry", self._retry),
+                           ("alt", self._alt)):
+            if layer.contains(x, y):
+                return key
+        if self._card.contains(x, y):
+            l, t, r, b = self._card.rect
+            margin = round(16*(self._state or {}).get("dpi",96)/96)
+            if l+margin <= x < r-margin and t+margin <= y < b-margin:
+                return "body"
+        return None
+
     def over_own_ui(self, x, y):
-        """鼠标是否在气泡按钮上（只有这些窗口接收点击）。"""
-        return (self._btn.contains(x, y) or self._copy.contains(x, y)
-                or self._copy_src.contains(x, y) or self._retry.contains(x, y)
-                or self._alt.contains(x, y))
+        """读译文或移向工具栏时保持气泡，透明阴影仍允许下面的段落触发。"""
+        return self._hover_target(x, y) is not None
 
     # -- 单词解释气泡 --
     def _word_pos(self, st, w, h, side):
@@ -786,7 +962,7 @@ class Bubble:
         chars_per_line = max(8.0, content_w / float(font_px))
         lines = int(len(st["original"]) * 0.45 / chars_per_line) + 1
         est = lines * round(font_px * 1.6) + round(24 * s) + 2 * round(14 * s) + round(8 * s)
-        gap = round(10 * s)
+        gap = round(16 * s)
         x0, y0, x1, y1 = st["rect"]
         if y1 + gap + est <= bottom:
             return "below"
@@ -794,7 +970,7 @@ class Bubble:
             return "above"
         return "cursor"
 
-    def _render(self):
+    def _render(self, animation=False):
         st = self._state
         if st is None:
             return
@@ -803,45 +979,68 @@ class Bubble:
             dpi = st["dpi"]
             s, font_px, _ = self._metrics(st)
             max_h = int((bottom - top) * 0.45)
+            hover = st.get("hover")
+            age, result_age = _motion_age(st, time.monotonic()) if "born" in st else (1., None)
+            x0, y0, x1, y1 = st["rect"]
+            # 在段落右端悬停时，短句气泡随鼠标向右移，尾巴仍指向取词点。
+            anchor = max(x0, min(x1, st["cursor"][0]))
+            pointer = anchor - x0 if st["side"] != "cursor" else 0
             img, margin, (w, h), positions = render_card(
                 st["text"], st["original"] if st["show_original"] else "",
-                st["status"], st["error"], font_px, max_h, dpi)
+                st["status"], st["error"], font_px, max_h, dpi,
+                side=st["side"], pointer=pointer, hover=hover, age=age, result_age=result_age)
 
-            x0, y0, x1, y1 = st["rect"]
-            gap = round(10 * s)
+            gap = round(16 * s)
             if st["side"] == "below":
                 x, y = x0, y1 + gap
             elif st["side"] == "above":
                 x, y = x0, y0 - gap - h
             else:
                 x, y = st["cursor"][0] + round(18 * s), st["cursor"][1] + round(22 * s)
-            x = min(max(x, left + 4), right - w - 4)
-            y = min(max(y, top + 4), bottom - h - 4)
+            if st["side"] != "cursor":
+                x = max(x, anchor - w + round(36*s))
+            x = min(max(x, left + margin), right - w - margin)
+            y = min(max(y, top + margin), bottom - h - margin)
 
-            # 段落高亮（裁到屏幕内）
-            hx0, hy0 = max(left, x0 - 4), max(top, y0 - 4)
-            hx1, hy1 = min(right, x1 + 4), min(bottom, y1 + 4)
-            if hx1 - hx0 > 8 and hy1 - hy0 > 8:
-                himg, hm = render_highlight(hx1 - hx0, hy1 - hy0, dpi)
-                self._hl_last = (himg, hx0 - hm, hy0 - hm)
-                if not self._capturing:
-                    self._hl.update(himg, hx0 - hm, hy0 - hm)
-            else:
-                self._hl.hide()
+            if not animation:
+                # 段落高亮（裁到屏幕内）
+                hx0, hy0 = max(left, x0 - 4), max(top, y0 - 4)
+                hx1, hy1 = min(right, x1 + 4), min(bottom, y1 + 4)
+                if hx1 - hx0 > 8 and hy1 - hy0 > 8:
+                    himg, hm = render_highlight(hx1 - hx0, hy1 - hy0, dpi)
+                    self._hl_last = (himg, hx0 - hm, hy0 - hm)
+                    if not self._capturing:
+                        self._hl.update(himg, hx0 - hm, hy0 - hm)
+                else:
+                    self._hl.hide()
 
-            self._card.update(img, x - margin, y - margin)
-            theme, family = _theme(), _family()
+            offset = round(_float_offset(age, result_age)*s)
+            if hover is None:
+                y += -offset if st["side"] == "above" else offset
+                y = min(max(y, top + margin), bottom - h - margin)
+            if age < .15:
+                img.putalpha(img.getchannel("A").point(lambda a: a*(.48+.52*age/.15)))
             win = (x - margin, y - margin)
+            # 只改变等待小泡或秒数时，复用已有的工具栏和原文高亮。
+            layout = (win, w, h, hover)
+            if animation:
+                self._card.update(img, *win, preserve_order=True)
+                if st.get("layout") == layout:
+                    return
+            else:
+                self._card.update(img, *win)
+            st["layout"] = layout
+            theme, family = _theme(), _family()
             self._place_button(self._btn, positions["original"],
-                               render_button(st["show_original"], dpi, "原文", theme, family), win)
+                               render_button(st["show_original"], dpi, "原文", theme, family, hover == "original"), win)
             self._place_button(self._copy, positions["copy"],
-                               render_copy_button(st.get("copied"), dpi, theme, family), win)
+                               render_copy_button(st.get("copied"), dpi, theme, family, hover == "copy"), win)
             self._place_button(self._copy_src, positions["copy_original"],
-                               render_button(False, dpi, "复制原文", theme, family), win)
+                               render_button(False, dpi, "复制原文", theme, family, hover == "copy_original"), win)
             self._place_button(self._retry, positions["retry"],
-                               render_button(False, dpi, "重试", theme, family), win)
+                               render_button(False, dpi, "重试", theme, family, hover == "retry"), win)
             self._place_button(self._alt, positions["alt"],
-                               render_button(False, dpi, "换模型", theme, family), win)
+                               render_button(False, dpi, "换模型", theme, family, hover == "alt"), win)
         except Exception:
             log.exception("绘制气泡失败")
 

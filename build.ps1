@@ -56,7 +56,7 @@ if ($running.Count -gt 0) {
 
 # 4) 清理旧产物
 if ($Clean) {
-    foreach ($path in @("build", "dist\TransBubble.exe")) {
+    foreach ($path in @("build\TransBubble", "dist\TransBubble.exe")) {
         if (Test-Path $path) {
             Remove-Item -Recurse -Force $path
             Write-Host "已清理 $path"
@@ -81,18 +81,21 @@ Write-Host "OK: dist\TransBubble.exe"
 Write-Host "size: $($item.Length) bytes"
 Write-Host "sha256: $hash"
 
-# 7) 自检：启动、探测、退出；只检查退出码和输出，不读也不改 dist\settings.json
+# 7) 窗口版 EXE 没有标准输出。用独立配置和日志核对本次离线自检。
 if ($SkipSelftest) {
     Write-Host "selftest: 已跳过（-SkipSelftest）"
     exit 0
 }
-$previous = $ErrorActionPreference
-$ErrorActionPreference = "Continue"     # 自检往 stderr 写日志时不要当成终止错误
-$output = & $exe --selftest 2>&1 | Out-String
-$code = $LASTEXITCODE
-$ErrorActionPreference = $previous
-if ($code -ne 0 -or $output -notmatch "SELFTEST OK") {
-    Write-Host $output
-    Fail "自检失败（退出码 $code）"
+$checkDir = Join-Path $PSScriptRoot ("build\check-" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $checkDir | Out-Null
+$configPath = Join-Path $checkDir 'settings.json'
+$logPath = Join-Path $checkDir 'trans_bubble.log'
+$process = Start-Process -FilePath $exe -ArgumentList @('--selftest', '--mock', '--config', ('"' + $configPath + '"')) -WindowStyle Hidden -PassThru
+if (-not $process.WaitForExit(60000)) {
+    Fail "自检超时，请检查 $logPath"
+}
+if ($process.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $logPath) -or
+    -not (Select-String -LiteralPath $logPath -SimpleMatch 'SELFTEST OK' -Quiet)) {
+    Fail "自检未通过，请退出运行中的实例并检查 $logPath"
 }
 Write-Host "selftest: SELFTEST OK"

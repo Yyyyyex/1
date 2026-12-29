@@ -382,7 +382,7 @@ class AppPumpRepairTests(unittest.TestCase):
     def _fake_app(self, bubble_visible=True, last_check=None):
         calls = []
         fake_bubble = types.SimpleNamespace(
-            visible=bubble_visible,
+            visible=bubble_visible, animate=mock.Mock(),
             repair_if_hidden=mock.Mock(side_effect=lambda: calls.append("repair")))
         after_calls = []
 
@@ -405,6 +405,7 @@ class AppPumpRepairTests(unittest.TestCase):
         app, calls, after_calls = self._fake_app(bubble_visible=True, last_check=0.0)
         trans_bubble.App._pump(app)
         self.assertEqual(calls, ["repair"])
+        app.bubble.animate.assert_called_once()
         self.assertEqual(len(after_calls), 1)
         self.assertEqual(after_calls[0][0], 15)
 

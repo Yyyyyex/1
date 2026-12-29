@@ -401,9 +401,9 @@ class HotkeyTests(unittest.TestCase):
         self.assertEqual(fake.hotkey_labels, tray.HOTKEY_LABELS)
         self.assertEqual(len(calls), 4)
 
-    def test_busy_primary_falls_back_to_shift_combo(self):
+    def test_busy_primary_and_short_combo_fall_back_to_shift_combo(self):
         def accept(hk_id, mods, vk):
-            return not (hk_id == 1 and mods == tray.MOD_CONTROL | tray.MOD_ALT | tray.MOD_NOREPEAT)
+            return hk_id != 1 or bool(mods & tray.MOD_SHIFT)
 
         fake, calls = self._tray_for_registration(accept)
         with self.assertLogs("transbubble", level="WARNING") as logs:
@@ -726,7 +726,8 @@ class SettingsDialogNewFieldsTests(unittest.TestCase):
                     joined = "\n".join(texts)
                     self.assertIn("隐私", joined)
                     self.assertIn("排除", joined)
-                    self.assertIn("Ctrl+Alt+T", joined)
+                    for label in tray.HOTKEY_LABELS.values():
+                        self.assertIn(label, joined)
                     # 填入排除列表和术语，保存后写回配置
                     dlg.t_exclude_apps.insert("1.0", "Chrome\nnotepad.exe\nchrome.exe\n")
                     dlg.t_exclude_titles.insert("1.0", "网银\n")

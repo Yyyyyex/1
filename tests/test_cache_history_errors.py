@@ -53,6 +53,22 @@ class _TempDirCase(unittest.TestCase):
 
 
 class CacheTests(_TempDirCase):
+    def test_eviction_removes_only_evicted_model(self):
+        cache = TranslationCache(self.path("c.json"), capacity=1)
+        cache.put("a", "first", model="m1")
+        cache.put("b", "second", model="m2")
+        self.assertIsNone(cache.get("a"))
+        self.assertEqual(cache.model_for("a", "fallback"), "fallback")
+        self.assertEqual(cache.get("b"), "second")
+        self.assertEqual(cache.model_for("b"), "m2")
+
+    def test_overwrite_without_model_clears_previous_model(self):
+        cache = TranslationCache(self.path("c.json"))
+        cache.put("a", "first", model="m1")
+        cache.put("a", "second")
+        self.assertEqual(cache.get("a"), "second")
+        self.assertEqual(cache.model_for("a", "fallback"), "fallback")
+
     def test_empty_translation_is_not_cached(self):
         cache = TranslationCache(self.path("c.json"))
         cache.put("k", "")

@@ -1,14 +1,35 @@
+# Python 与本机构建
 __pycache__/
-*.pyc
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
 build/
-dist/settings.json
-dist/history.json
-dist/usage.json
-dist/trans_bubble.log
-.abc_*/
+dist/
+*.exe
+*.pkg
+*.log
+*.log.*
+.env
+.env.*
+.vscode/
+.idea/
+
+# 运行时数据、导出档案及本地预览
+/settings.json
+/history.json
+/vocab.json
+/usage.json
+/cache.json
+/profiles/
+/UI预览/
+
+# 本地开发流程
+.abc_*
 abc_workflow.py
 acceptance_agent.py
 agent_probe.py
+agent_a.md
 engineering_worker.py
 workflow.json
 WORKFLOW.md

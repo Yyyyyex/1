@@ -1,13 +1,13 @@
 # -*- coding: utf-8 -*-
-"""生成托盘图标 bubble.ico（薄荷绿的小气泡，里面一个"译"字）。
+"""生成托盘图标 bubble.ico（与主页一致的对话气泡）。
 
 用法：python make_icon.py
 """
 import os
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw
 
-MINT = (47, 191, 159)
+MINT = (0, 126, 120)
 SIZE = 256
 SCALE = 4
 
@@ -20,15 +20,10 @@ def draw_icon():
     d.rounded_rectangle((20 * u, 28 * u, 236 * u, 196 * u), radius=52 * u, fill=MINT + (255,))
     # 小尾巴
     d.polygon([(64 * u, 190 * u), (52 * u, 236 * u), (116 * u, 192 * u)], fill=MINT + (255,))
-    font = None
-    for name in ("msyhbd.ttc", "msyh.ttc", "simhei.ttf"):
-        try:
-            font = ImageFont.truetype(name, 118 * u)
-            break
-        except OSError:
-            continue
-    if font is not None:
-        d.text((128 * u, 110 * u), "译", font=font, fill=(255, 255, 255, 255), anchor="mm")
+    for y, end in ((84, 178), (126, 144)):
+        d.rounded_rectangle((67*u, y*u, end*u, (y+16)*u), radius=8*u, fill='white')
+    d.ellipse((169*u, 3*u, 249*u, 83*u), fill='white')
+    d.ellipse((181*u, 15*u, 237*u, 71*u), fill='#FF875B')
     return big.resize((SIZE, SIZE), Image.LANCZOS)
 
 

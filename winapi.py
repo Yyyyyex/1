@@ -39,6 +39,8 @@ VK_MENU = 0x12
 VK_SHIFT = 0x10
 VK_LSHIFT = 0xA0
 VK_C = 0x43
+VK_F7 = 0x76
+VK_F8 = 0x77
 VK_F9 = 0x78
 HOLD_KEYS = {"lshift": VK_LSHIFT, "ctrl": VK_CONTROL, "alt": VK_MENU}
 
@@ -454,7 +456,7 @@ class LayeredWindow:
         self._dib_size = (w, h)
 
     # -- 显示/更新 --
-    def update(self, image, x, y):
+    def update(self, image, x, y, *, preserve_order=False):
         """把一张 RGBA 图贴到屏幕 (x, y)，并确保窗口可见且位于置顶带最上面。"""
         w, h = image.size
         if w <= 0 or h <= 0:
@@ -478,7 +480,9 @@ class LayeredWindow:
         # hide/show、截图高亮恢复或别的置顶窗口都会打乱同一组气泡窗口的层级
         # （卡片被文档窗口盖住但按钮还在、或卡片盖住按钮）。每次更新后重新置顶，
         # 最终的叠放顺序由 update 调用顺序决定：高亮 → 卡片 → 按钮。
-        self.raise_topmost()
+        # 动画帧保持已有层级，防止气泡在刷新时短暂遮住独立的工具按钮。
+        if not preserve_order:
+            self.raise_topmost()
         self.rect = (int(x), int(y), int(x) + w, int(y) + h)
 
     def raise_topmost(self):

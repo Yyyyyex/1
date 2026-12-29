@@ -1,4 +1,4 @@
-# 运行时依赖（随行翻译气泡 v1.5.0，Python 3.12 实测）
+# 运行时依赖（随行翻译气泡 v1.6.0，Python 3.12 实测）
 # 安装：python -m pip install -r requirements.txt
 #
 # 上界说明：这些库都在用着的版本上验证过；大版本升级可能改 API（comtypes 2.x、winsdk 2.x

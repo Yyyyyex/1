@@ -20,7 +20,7 @@ from tkinter import messagebox
 
 import winapi
 
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 LOG = logging.getLogger("transbubble")
 
 TICK = 0.08            # 监视线程的轮询间隔（秒）
@@ -111,6 +111,7 @@ class App:
         self.cancel = None
         self._render_pending = False
         self._last_bubble_check = 0.0
+        self._pump_job = None
         self._closing = False             # 正在退出：不再收事件、不再起线程
         self._workers = []                # 后台线程（翻译/单词/框选/剪贴板/监视），退出时统一取消并等待
         self._workers_lock = threading.Lock()
@@ -133,6 +134,7 @@ class App:
         self._home_dialog = None
         self._fulltext_dialog = None
         self._f9_was_down = False
+        self._paused_fulltext = None
         self._copied_job = None
         self._clip_busy = False
         self._manual_origin = None
@@ -176,11 +178,11 @@ class App:
         self.menu_state = {}
         self._refresh_menu_state()
         self.tray = tray.Tray(resource_path("bubble.ico"), lambda: self.menu_state,
-                              lambda cmd: self.events.put(("tray", cmd)), hotkeys_enabled=False)
+                              lambda cmd: self.events.put(("tray", cmd)), hotkeys_enabled=not self.selftest)
 
     # ------------------------------------------------------------ 启动 ----
     def start(self):
-        self.root.after(15, self._pump)
+        self._pump_job = self.root.after(15, self._pump)
         if self.selftest:
             self._begin_backend(show_first_run=False)
             return
@@ -195,6 +197,8 @@ class App:
         self._watch_thread = self._spawn(self._watch, name="watch")
         self._update_tip()
         self._notify_hotkey_fallback()
+        if self._dialog is not None and self._dialog.win.winfo_exists():
+            self._dialog.refresh_hotkeys(self.tray.hotkey_labels)
         if show_first_run and not self._configured() and not self.mock:
             self.root.after(800, self._open_first_run_settings)
         elif not self.selftest and show_first_run and self.enabled:
@@ -218,9 +222,9 @@ class App:
             return
         parts = []
         for now, old in changed:
-            parts.append("%s 已被别的程序占用，改用 %s" % (old, now))
+            parts.append("%s 不可用，改用 %s" % (old, now))
         for name in errors:
-            parts.append("%s 注册失败（被别的程序占用）" % name)
+            parts.append("%s 注册失败，可从托盘使用" % name)
         message = "；".join(parts) + "。其余功能不受影响。"
         LOG.info("热键提示：%s", message)
         if not self.selftest:
@@ -285,6 +289,9 @@ class App:
             return                          # 托盘和主页都可能触发退出：只执行一次
         self._closing = True
         self._stop.set()
+        if getattr(self, '_pump_job', None) is not None:
+            self.root.after_cancel(self._pump_job)
+            self._pump_job = None
         self._cancel_translation()          # 正在进行的翻译/单词解释立刻取消（并退回预扣的用量）
         self._cancel_word()
         watchdog = threading.Timer(3.0, _hard_exit)   # 保险：哪里卡住都一定退出
@@ -304,8 +311,11 @@ class App:
 
     # ------------------------------------------------------------ 主循环 ----
     def _pump(self):
+        self._pump_job = None
         try:
             while True:
+                if getattr(self, '_closing', False):
+                    return
                 event = self.events.get_nowait()
                 try:
                     self._handle(event)
@@ -315,13 +325,16 @@ class App:
             pass
         try:
             # 兜底：气泡显示期间若某个分层窗口被系统/其它程序隐藏，定期用 Win32 状态查一次并重画。
-            if self.bubble.visible and time.monotonic() - self._last_bubble_check >= 0.5:
-                self._last_bubble_check = time.monotonic()
-                self.bubble.repair_if_hidden()
+            if self.bubble.visible:
+                now = time.monotonic()
+                if now - self._last_bubble_check >= 0.5:
+                    self._last_bubble_check = now
+                    self.bubble.repair_if_hidden()
+                self.bubble.animate(now)
         except Exception:
             LOG.exception("检查气泡显示失败")
         try:
-            self.root.after(15, self._pump)
+            self._pump_job = self.root.after(15, self._pump)
         except tk.TclError:
             pass                          # 窗口已经销毁（正在退出）
 
@@ -355,6 +368,8 @@ class App:
             self._on_tray(event[1])
         elif kind == "fulltext":
             self._open_fulltext()
+        elif kind == "clipboard_notice":
+            self.tray.balloon("选中文字翻译", event[1])
         elif kind == "clipboard":
             self._on_clipboard(event[1], event[2])
         elif kind == "region":
@@ -372,6 +387,7 @@ class App:
         last_sig = None
         last_sig_check = 0.0
         key_was_down = False
+        chord_held = False
         outside_since = None
         word_outside_since = None
         while not self._stop.is_set():
@@ -386,7 +402,9 @@ class App:
 
                 # F9：打开 / 关闭全文窗口（暂停时也能看）
                 f9_down = self._key_down(winapi.VK_F9)
-                if f9_down and not self._f9_was_down:
+                if (f9_down and not self._f9_was_down and not any(
+                        self._key_down(vk) for vk in (winapi.VK_CONTROL, winapi.VK_MENU,
+                                                      winapi.VK_SHIFT, 0x5B, 0x5C))):
                     self._post(("fulltext",))
                 self._f9_was_down = f9_down
 
@@ -427,6 +445,13 @@ class App:
                 mode = cfg["trigger_mode"]
                 word_mode = bool(cfg["show_dot"])     # 小圆点开着：鼠标下的单词也要解释
                 key_down = mode == "hold" and winapi.hold_key_down(cfg["hold_key"])
+                # 全局组合键与按住翻译共用修饰键，松开一半时也不能再触发取词。
+                if not key_down:
+                    chord_held = False
+                elif self._key_down(winapi.VK_CONTROL) and any(
+                        self._key_down(vk) for vk in (winapi.VK_MENU, winapi.VK_F7, winapi.VK_F8)):
+                    chord_held = True
+                key_down = key_down and not chord_held and not getattr(self, "_clip_busy", False)
                 key_pressed = key_down and not key_was_down
                 key_was_down = key_down
                 moved = probe_x is None or abs(x - probe_x) > PROBE_EPS or abs(y - probe_y) > PROBE_EPS
@@ -737,6 +762,7 @@ class App:
         if ts != self.ts or self.cur is None:
             return
         self.text = full
+        self._paused_fulltext = None
         self.error = False
         self.status = getattr(full, "model", "") or self.settings["model"]
         self._last_model = getattr(full, "model", "") or self.settings["model"]
@@ -912,6 +938,10 @@ class App:
         s = self.settings
         if cmd == t.CMD_TOGGLE:
             self.enabled = not self.enabled
+            # 暂停会清理悬停气泡。保留这次已完成的译文，供暂停期间用 F9 查看。
+            self._paused_fulltext = None
+            if not self.enabled and self.cur is not None and self.text and not self.error:
+                self._paused_fulltext = (self.cur.text, self.text, self.status)
             self._update_tip()
             if self._home_dialog is not None:
                 self._home_dialog.set_enabled(self.enabled)
@@ -1163,10 +1193,13 @@ class App:
             return
         original = self.cur.text if self.cur is not None else ""
         translation = self.text
+        model = self.status
+        if not original and not translation and getattr(self, '_paused_fulltext', None):
+            original, translation, model = self._paused_fulltext
         if not original and not translation:
             self.tray.balloon("随行翻译气泡", "当前没有可查看的译文。")
             return
-        status = "模型：%s" % self.status if self.status else ""
+        status = "模型：%s" % model if model else ""
         from dialogs import FullTextDialog
         self._fulltext_open = True
         self._fulltext_dialog = FullTextDialog(self.root, original, translation, status,
@@ -1214,19 +1247,28 @@ class App:
             return
         if self._clip_busy:
             return
+        foreground = winapi.foreground_info()[0]
         self._clip_busy = True
-        self._spawn(self._clipboard_worker, (), "clipboard")
+        self._spawn(self._clipboard_worker, (foreground,), "clipboard")
 
-    def _clipboard_worker(self):
+    def _clipboard_worker(self, foreground=None):
         """后台线程：模拟 Ctrl+C，读剪贴板，把结果丢回主线程。"""
         previous = ""
         text = ""
         try:
+            # 不能带着 Ctrl/Alt/Shift 注入复制，也不能向切换后的窗口发按键。
+            if not winapi.wait_hotkey_released(timeout=1.5):
+                self._post(("clipboard_notice", "请松开快捷键后重试。"))
+                return
+            if getattr(self, "_closing", False):
+                return
+            if foreground is not None and (
+                    not foreground or winapi.foreground_info()[0] != foreground or self._is_excluded()):
+                self._post(("clipboard_notice", "前台窗口已变化或被排除，本次未取词。"))
+                return
             previous = winapi.get_clipboard_text() or ""
-            # 等修饰键松开，避免前台收到其他组合。
-            winapi.wait_hotkey_released()
-            winapi.send_ctrl_c()
-            deadline = time.monotonic() + 0.45
+            sent = winapi.send_ctrl_c()
+            deadline = time.monotonic() + (0.45 if sent else 0)
             while time.monotonic() < deadline:
                 time.sleep(0.015)
                 current = winapi.get_clipboard_text() or ""
@@ -1242,7 +1284,8 @@ class App:
         self._post(("clipboard", text, previous))
 
     def _on_clipboard(self, text, previous=""):
-        text = (text or "").strip()
+        copied = text or ""
+        text = copied.strip()
         if not text:
             self.tray.balloon("随行翻译气泡", "剪贴板里没有文字，也没有选中的文字。")
             return
@@ -1252,10 +1295,13 @@ class App:
         para = Paragraph(text, (x, y, x + 1, y + 1), "clip")
         LOG.info("翻译剪贴板/选中文字：%d 字", len(text))
         self._start(para)
-        if previous and previous.strip() != text:
+        if previous and previous != copied:
             # 模拟 Ctrl+C 覆盖了剪贴板：稍后把用户原来的内容还回去
+            def restore():
+                if winapi.get_clipboard_text() == copied:
+                    winapi.set_clipboard_text(previous)
             try:
-                self.root.after(600, lambda: winapi.set_clipboard_text(previous))
+                self.root.after(600, restore)
             except tk.TclError:
                 pass
 
@@ -1293,7 +1339,9 @@ class App:
             on_settings=lambda: self.open_settings(first_run=not self._configured()),
             on_exit=self.quit, startup=startup, enabled=self.enabled,
             on_toggle=lambda: self._on_tray(self._tray_mod.CMD_TOGGLE),
-            on_translate=self._home_translate)
+            on_translate=self._home_translate,
+            on_shortcuts=lambda: self.open_settings(category='actions'),
+            hotkey_labels=self._hotkey_snapshot())
 
     def _home_translate(self, action, source, target):
         """主页直接翻译已复制文字或截图，成功时由主页关闭窗口。"""
@@ -1344,12 +1392,23 @@ class App:
         if self._backend_started:
             self._update_tip()
 
-    def open_settings(self, first_run=False):
+    def _hotkey_snapshot(self):
+        """None 表示尚未进入托盘；空的按键标签表示注册失败。"""
+        if not getattr(self, "_backend_started", False):
+            return None
+        return dict(self.tray.hotkey_labels)
+
+    def open_settings(self, first_run=False, category=None):
         from dialogs import SettingsDialog
         if self._dialog is not None:
             try:
                 if self._dialog.win.winfo_exists():
+                    if category:
+                        self._dialog._scroll_to_setting(category)
+                    if self._dialog.win.state() == 'iconic':
+                        self._dialog.win.deiconify()
                     self._dialog.win.lift()
+                    self._dialog.win.focus_force()
                     return
             except tk.TclError:
                 pass
@@ -1358,7 +1417,9 @@ class App:
                                       on_ocr_changed=self.capture.invalidate_ocr,
                                       cache=self.cache, usage=self.usage,
                                       on_cache_clear=self._clear_cache,
-                                      on_usage_reset=self._reset_usage)
+                                      on_usage_reset=self._reset_usage,
+                                      hotkey_labels=self._hotkey_snapshot(),
+                                      category=category or 'provider')
 
     def _on_settings_saved(self):
         import bubble as bubble_mod
@@ -1453,7 +1514,9 @@ def selftest(app):
     except Exception:
         ok = False
         LOG.exception("自检失败")
-    print("SELFTEST OK" if ok else "SELFTEST FAILED")
+    result = "SELFTEST OK" if ok else "SELFTEST FAILED"
+    LOG.info(result)
+    print(result)
     app.quit()
 
 
@@ -1485,6 +1548,10 @@ def main():
     LOG.info("启动 TransBubble %s%s", VERSION, "（模拟模式）" if args.mock else "")
     root = tk.Tk()
     root.withdraw()
+    try:
+        root.iconbitmap(default=resource_path("bubble.ico"))
+    except tk.TclError:
+        LOG.debug("未能加载窗口图标", exc_info=True)
     app = App(root, settings, mock=args.mock, selftest=args.selftest)
     app.start()
     if args.selftest:
