@@ -20,7 +20,7 @@ from tkinter import messagebox
 
 import winapi
 
-VERSION = "1.6.0"
+VERSION = "1.7.0"
 LOG = logging.getLogger("transbubble")
 
 TICK = 0.08            # 监视线程的轮询间隔（秒）
@@ -143,6 +143,7 @@ class App:
         self._limit_notified = ""
         self._last_model = ""
         self._prefer_model = None
+        self._region_pending = False
         self._region_selector = None
         self._history_dialog = None
         self._langs = (settings.get("source_lang", "自动识别"),
@@ -194,6 +195,7 @@ class App:
             return
         self._backend_started = True
         self.tray.start()
+        self._sync_floating()
         self._watch_thread = self._spawn(self._watch, name="watch")
         self._update_tip()
         self._notify_hotkey_fallback()
@@ -203,6 +205,22 @@ class App:
             self.root.after(800, self._open_first_run_settings)
         elif not self.selftest and show_first_run and self.enabled:
             self.root.after(1200, self._welcome)
+
+    def _sync_floating(self):
+        if self.selftest or not self._backend_started:
+            return
+        floating = self.bubble.floating
+        if not self.settings.get("show_float", True):
+            if floating is not None:
+                self.bubble.floating = None
+                floating.destroy()
+            return
+        if floating is None:
+            from floating import FloatingSwitch
+            self.bubble.floating = FloatingSwitch(
+                self.root, lambda: self._on_tray(self._tray_mod.CMD_TOGGLE),
+                lambda xy: self.settings.set("float_position", xy),
+                self.settings.get("float_position", ""))
 
     def _open_first_run_settings(self):
         if not self._configured() and not self.mock:
@@ -324,6 +342,11 @@ class App:
         except queue.Empty:
             pass
         try:
+            if getattr(self, "_backend_started", False) and not self.selftest:
+                self._update_tip()
+                floating = self.bubble.floating
+                if floating is not None and self._region_selector is None and not self._region_pending:
+                    floating.tick(self.enabled)
             # 兜底：气泡显示期间若某个分层窗口被系统/其它程序隐藏，定期用 Win32 状态查一次并重画。
             if self.bubble.visible:
                 now = time.monotonic()
@@ -373,8 +396,10 @@ class App:
         elif kind == "clipboard":
             self._on_clipboard(event[1], event[2])
         elif kind == "region":
+            self._region_pending = False
             self._on_region(event[1])
         elif kind == "region_error":
+            self._region_pending = False
             self.tray.balloon("框选截图翻译失败", self._clean_error(event[1]))
 
     # ------------------------------------------------------------ 监视 ----
@@ -922,7 +947,7 @@ class App:
     def _refresh_menu_state(self):
         s = self.settings.data
         self.menu_state = {
-            "paused": not self.enabled,
+            "paused": not self.enabled, "show_float": s.get("show_float", True),
             "trigger_mode": s["trigger_mode"], "hold_key": s["hold_key"],
             "show_original": s["show_original"], "show_dot": s["show_dot"],
             "ocr_fallback": s["ocr_fallback"], "cache_to_disk": s["cache_to_disk"],
@@ -930,7 +955,14 @@ class App:
         }
 
     def _update_tip(self):
-        self.tray.set_tip("随行翻译气泡" + ("" if self.enabled else "（已暂停）"))
+        # 手动翻译在暂停状态下也可运行，结束后回到暂停图标。
+        if self._charge is not None or self._wcharge is not None:
+            state = "busy"
+        elif (self.shown and self.error) or (self.bubble.word_visible and self.word_error):
+            state = "error"
+        else:
+            state = "idle" if self.enabled else "paused"
+        self.tray.set_status(state)
 
     def _on_tray(self, cmd):
         LOG.info("托盘命令 %s", cmd)
@@ -953,6 +985,11 @@ class App:
             s.update(trigger_mode="hold", hold_key=key)
         elif cmd == t.CMD_SHOW_ORIGINAL:
             self.toggle_original()
+        elif cmd == t.CMD_FLOAT:
+            s.set("show_float", not s.get("show_float", True))
+            if self._dialog is not None and self._dialog.win.winfo_exists():
+                self._dialog.v_float.set(s.get("show_float", True))
+            self._sync_floating()
         elif cmd == t.CMD_DOT:
             s.set("show_dot", not s["show_dot"])
             if not s["show_dot"]:
@@ -1104,7 +1141,11 @@ class App:
             except Exception:
                 pass
             self._region_selector = None
+        if getattr(self, "_region_pending", False):
+            return
         from dialogs import RegionSelector
+        if getattr(self.bubble, "floating", None) is not None:
+            self.bubble.floating.hide()
         try:
             self._region_selector = RegionSelector(self.root, self._on_region_selected,
                                                    on_cancel=self._on_region_cancel)
@@ -1117,6 +1158,7 @@ class App:
         self._region_selector = None
 
     def _on_region_selected(self, rect):
+        self._region_pending = True
         self._region_selector = None
         LOG.info("框选区域 %s，开始识别", rect)
         self._spawn(self._region_worker, (rect,), "region")
@@ -1435,6 +1477,7 @@ class App:
                     self._home_dialog.refresh_from_settings()
             except tk.TclError:
                 pass
+        self._sync_floating()
         self.cache.set_persist(bool(self.settings["cache_to_disk"]))
         self.capture.invalidate_ocr()
         self._refresh_menu_state()
@@ -1507,6 +1550,18 @@ def selftest(app):
         if len(ocrlang.PACKS) != 35 or not ocrlang.packs_in_category("全部", "日文"):
             ok = False
             LOG.error("自检：语言库清单或搜索异常")
+        from sea_salt import logo
+        for dark in (False, True):
+            logo(16, dark)
+            logo(44, dark)
+        if app.mock:
+            frames = app.tray.loaded_icons()
+            expected = {"idle", "paused", "error"} | {
+                f"busy-{i:02d}" for i in range(app._tray_mod.FRAME_COUNT)}
+            LOG.info("自检：托盘有效图标 %d/%d", len(frames), len(expected))
+            if expected - frames:
+                ok = False
+                LOG.error("托盘图标未加载：%s", sorted(expected - frames))
         LOG.info("自检：气泡 %s，缓存 %d 条", "正常" if app.bubble is not None else "异常",
                  len(app.cache._items))
         LOG.info("自检：历史 %d 条，生词 %d 条，今日用量 %s",
@@ -1555,7 +1610,11 @@ def main():
     app = App(root, settings, mock=args.mock, selftest=args.selftest)
     app.start()
     if args.selftest:
-        root.after(2500, lambda: selftest(app))
+        # 离线打包自检同时验证托盘帧在单文件资源目录中可用。
+        if args.mock:
+            for delay, status in ((60, "paused"), (310, "busy"), (2310, "error"), (2600, "idle")):
+                root.after(delay, app.tray.set_status, status)
+        root.after(3000, lambda: selftest(app))
     try:
         root.mainloop()
     except KeyboardInterrupt:

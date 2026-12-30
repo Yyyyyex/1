@@ -1,6 +1,7 @@
 """随行翻译的主页视图。示例完全离线，不向翻译服务发送请求。"""
 import tkinter as tk
 from bubble_scene import BubbleScene
+from sea_salt import HOVER, PRESSED, SEA, BLUE
 from ui_kit import (Artwork, brand, rounded_button, language_picker, FONT,
                     INK, TEAL, MUTED, PAGE, WHITE, MINT, LINE)
 from config import AUTO_LANG, LANGS, SOURCE_LANGS
@@ -31,17 +32,17 @@ def backdrop():
 def action_tile(region, hover):
     a = Artwork(370, 76, PAGE)
     a.rect(0, 0, 370, 76, 15, '#F7FFFD' if hover else WHITE, TEAL if hover else LINE)
-    a.rect(18, 16, 44, 44, 13, '#FFF0E7' if region else MINT)
+    a.rect(18, 16, 44, 44, 13, '#DCF2FC' if region else MINT)
     if region:
         for dx in (-1, 1):
             for dy in (-1, 1):
                 x, y = 40+dx*10, 38+dy*10
-                a.line('#C45226', x-dx*6,y, x,y, x,y-dy*6)
-        a.rect(35, 34, 10, 8, 1, '#E77844')
+                a.line(TEAL, x-dx*6,y, x,y, x,y-dy*6)
+        a.rect(35, 34, 10, 8, 1, BLUE)
     else:
         a.rect(31, 28, 18, 22, 3, TEAL)
         a.rect(33, 30, 14, 18, 2, MINT)
-        a.rect(35, 26, 10, 6, 2, TEAL)
+        a.rect(35, 26, 10, 6, 2, SEA)
         a.line(TEAL, 36,37, 44,37)
         a.line(TEAL, 36,42, 42,42)
     a.line(MUTED, 343,34, 348,39, 343,44)
@@ -96,7 +97,7 @@ def build_home(home):
         home.b_shortcuts = pill('快捷键', home.on_shortcuts, 262,14,88,36, fg=INK, border=LINE)
     home.l_state = label('', 385, 15, 208, 34, 13, anchor='e')
     if home.on_toggle:
-        home.b_pause = pill('', home.on_toggle, 606,14,94,36, color=MINT, hover='#C9EEE8')
+        home.b_pause = pill('', home.on_toggle, 606,14,94,36, color=MINT, hover=HOVER)
     if home.on_settings:
         pill('设置', home._open_settings, 712,14,76,36, fg=INK, border=LINE)
     home.set_enabled(home.enabled)
@@ -121,7 +122,7 @@ def build_home(home):
         if src != AUTO_LANG:
             home.v_source.set(tgt)
             home.v_target.set(src)
-    home.swap = pill('',swap,388,280,44,44,color=MINT,hover='#BDE8E2',size=22)
+    home.swap = pill('',swap,388,280,44,44,color=MINT,hover=HOVER,size=22)
     home.l_hint = label('',56,338,704,32,13,MUTED)
     home.l_error = label('',56,338,704,32,13,'#B42318')
     if home.on_translate:
@@ -138,11 +139,11 @@ def build_home(home):
                 home.b_clipboard = b
     home.l_api = label('',34,507,461,26,14,TEAL,PAGE,True)
     if home.on_settings:
-        home.b_settings = pill('接口设置', home._open_settings, 32,535,90,30,PAGE,'#DCEFEB','#C8EAE4',TEAL)
+        home.b_settings = pill('接口设置', home._open_settings, 32,535,90,30,PAGE,MINT,HOVER,TEAL)
     pill('退出程序' if home.startup else '关闭',home._exit if home.startup else home.close,
          492,510,104,50,PAGE,PAGE,'#E4EDEE',MUTED)
     home.b_start = pill('开始使用  →' if home.startup else '保存并关闭', home._start,
-                        608,510,180,50,PAGE,TEAL,'#00665F',WHITE,size=16)
+                        608,510,180,50,PAGE,TEAL,PRESSED,WHITE,size=16)
     label('翻译内容会发送给所选服务商。可在「设置 → 隐私与排除」中跳过敏感窗口。',
           58,576,724,28,13,MUTED,PAGE)
     for var in (home.v_source, home.v_target):

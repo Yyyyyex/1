@@ -406,7 +406,8 @@ class AppSmokeIntegrationTests(_TkTempCase):
         app = trans_bubble.App(self.root, settings, mock=True, selftest=True)
         app.enabled = False
         app.start()
-        para = Paragraph("Hello world, integration.", (40, 40, 400, 70), "uia")
+        # 暂停时监视线程必须收起自动取词气泡。用允许保留的手动翻译气泡测试窗口修复。
+        para = Paragraph("Hello world, integration.", (40, 40, 400, 70), "clip")
         app.cur = para
         app._show_current()
         app.bubble.update("你好", "m1")

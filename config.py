@@ -50,6 +50,8 @@ DEFAULTS = {
     "hover_delay_ms": 350,
     "min_words": 4,
     "show_original": False,
+    "show_float": True,          # 悬浮翻译开关，与随行小圆点分别控制
+    "float_position": "",        # 用户拖动后的中心点，允许副屏负坐标
     "show_dot": False,           # 随行小圆点：开启后鼠标停在单词上会解释单词（段落翻译照常）
     "cache_to_disk": False,      # 把译文存到硬盘（下次启动直接用）；关掉时只在内存里，并删除已存的文件
     "ocr_fallback": True,

@@ -43,7 +43,7 @@ if ($LASTEXITCODE -ne 0) {
 Write-Host "Python $version"
 
 # 2) 依赖
-& $Python -c "import PIL, comtypes, winsdk, PyInstaller" 2>$null
+& $Python -c "import PIL, comtypes, winsdk, PyInstaller, resvg_py" 2>$null
 if ($LASTEXITCODE -ne 0) {
     Fail "缺少依赖，先执行：$Python -m pip install -r requirements.txt -r requirements-build.txt"
 }

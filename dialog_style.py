@@ -3,6 +3,7 @@ import tkinter as tk
 from tkinter import ttk
 
 from tkinter import font as tkfont
+from sea_salt import HOVER, PRESSED, SEA
 from ui_kit import Artwork, FONT, PAGE, WHITE, INK, MUTED, TEAL, MINT, LINE, rounded_button
 
 BODY = (FONT, -13)
@@ -48,22 +49,22 @@ def _button(button):
     if getattr(button.winfo_toplevel(), 'settings_view', False):
         text = button['text']
         danger = text.startswith(('删除','清空','重置'))
-        fill, fg, hover = ('#FFF0E9','#AB4528','#FFDDCE') if danger else (MINT,TEAL,'#C9EEE8')
+        fill, fg, hover = ('#FFF0E9','#AB4528','#FFDDCE') if danger else (MINT,TEAL,HOVER)
         width = tkfont.Font(root=button, font=BODY).measure(text) + 22
         rounded_button(button, width, 28 if text == '删除' else 34, WHITE,
                        fill, hover, fg, 13, False)
         return
     text = button['text']
     if text in ('应用设置', '复制译文', '复制解释', '下载所选语言包'):
-        bg, fg, pressed = TEAL, WHITE, '#006761'
+        bg, fg, pressed = TEAL, WHITE, PRESSED
     elif text.startswith(('清空', '删除', '重置')):
         bg, fg, pressed = '#FFF0E9', '#A13B21', '#FFDFD2'
     elif text in ('关闭', '取消'):
         bg, fg, pressed = '#E3ECEE', INK, LINE
     else:
-        bg, fg, pressed = MINT, '#006C66', '#C4EDE5'
+        bg, fg, pressed = MINT, TEAL, HOVER
     button.configure(bg=bg, fg=fg, activebackground=pressed, activeforeground=fg,
-                     disabledforeground='#78929B' if bg != TEAL else '#C4EDE5',
+                     disabledforeground='#78929B' if bg != TEAL else HOVER,
                      font=BODY, bd=0, relief='flat', cursor='hand2', highlightthickness=1,
                      highlightbackground=bg, highlightcolor=INK,
                      padx=6, pady=2 if text == '删除' else 5)
@@ -109,7 +110,7 @@ def _section(box):
                   pady=12, highlightthickness=1, highlightbackground='#E0ECEE', highlightcolor='#E0ECEE')
     if not box['labelwidget']:
         heading = tk.Frame(box, bg=WHITE, padx=17, pady=2)
-        tk.Frame(heading, bg='#FF875B', width=4, height=16).pack(side='left', padx=(0, 9))
+        tk.Frame(heading, bg=SEA, width=4, height=16).pack(side='left', padx=(0, 9))
         tk.Label(heading, text=box['text'], font=TITLE, fg=INK, bg=WHITE).pack(side='left')
         box.configure(labelwidget=heading)
     _form_layout(box)
@@ -150,7 +151,7 @@ def _visit(w, bg):
         old = w['bg'].lower()
         if getattr(w,'form_body',False):
             _form_layout(w)
-        if old == '#ff875b':
+        if old == SEA.lower():
             bg = old
         elif old == LINE.lower():
             bg = LINE

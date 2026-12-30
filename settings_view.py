@@ -2,6 +2,7 @@
 import tkinter as tk
 from PIL import Image, ImageDraw, ImageFont, ImageTk
 from bubble_scene import BubbleScene
+from sea_salt import logo, PRESSED, HOVER
 from ui_kit import (Artwork, brand, rounded_button, FONT, INK,
                     MUTED, TEAL, WHITE, PAGE, LINE, MINT)
 
@@ -33,7 +34,7 @@ def settings_header(dialog):
     tk.Frame(header, bg=LINE).place(x=228, y=22, width=1, height=21)
     tk.Label(header, text='设置', font=(FONT,-16,'bold'), bg=WHITE, fg=INK).place(x=244,y=18)
     save = tk.Button(header, text='应用设置', command=dialog.save)
-    rounded_button(save, 114, 38, WHITE, TEAL, '#00665F', WHITE).pack(
+    rounded_button(save, 114, 38, WHITE, TEAL, PRESSED, WHITE).pack(
         side='right', padx=(10,32))
     dialog._save_button = save
     cancel = tk.Button(header, text='取消', command=dialog.close)
@@ -79,11 +80,7 @@ def settings_section(outer, title):
     _corners(panel, WHITE, LINE)
     heading = _custom(tk.Frame(panel, bg=WHITE))
     heading.pack(fill='x', padx=20, pady=(14,7))
-    dot = Artwork(18,20,WHITE)
-    dot.rect(0,4,12,11,4,TEAL)
-    dot.shape(TEAL,2,12,2,18,8,13)
-    dot.rect(10,1,6,6,3,'#FF875B')
-    heading.art = dot.photo(int, heading)
+    heading.art = ImageTk.PhotoImage(logo(22), master=heading)
     tk.Label(heading, image=heading.art, bg=WHITE, bd=0).pack(side='left', padx=(0,6))
     tk.Label(heading, text=title, font=(FONT,-16,'bold'), bg=WHITE, fg=INK).pack(side='left')
     panel.body = tk.Frame(panel, bg=WHITE)
@@ -213,7 +210,7 @@ def language_row(dialog, parent):
             dialog.v_lang.set(src)
 
     button = tk.Button(row, command=swap)
-    rounded_button(button,44,44,WHITE,MINT,'#BDE8E2',TEAL,22)
+    rounded_button(button,44,44,WHITE,MINT,HOVER,TEAL,22)
     button.grid(row=1, column=1, padx=16)
     dialog.swap = button
 

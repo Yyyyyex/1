@@ -3,6 +3,7 @@
 import ctypes
 import ctypes.wintypes as wt
 import logging
+from pathlib import Path
 import threading
 
 from winapi import VK_F7, VK_F8
@@ -21,6 +22,7 @@ CMD_MODE_HOLD_LSHIFT = 1011
 CMD_MODE_HOLD_CTRL = 1012
 CMD_MODE_HOLD_ALT = 1013
 CMD_SHOW_ORIGINAL = 1020
+CMD_FLOAT = 1025
 CMD_DOT = 1021
 CMD_OCR = 1022
 CMD_CACHE = 1023
@@ -78,6 +80,11 @@ WM_RBUTTONUP = 0x0205
 WM_HOTKEY = 0x0312
 WM_APP = 0x8000
 TRAY_MSG = WM_APP + 1
+STATUS_MSG = WM_APP + 2
+WM_TIMER = 0x0113
+ICON_TIMER = 52
+FRAME_COUNT = 12
+STATUS_LABELS = {"idle": "运行中", "paused": "已暂停", "busy": "翻译中", "error": "翻译失败"}
 
 NIM_ADD, NIM_MODIFY, NIM_DELETE = 0, 1, 2
 NIF_MESSAGE, NIF_ICON, NIF_TIP, NIF_INFO = 0x01, 0x02, 0x04, 0x10
@@ -85,7 +92,7 @@ NIIF_INFO = 0x01
 MF_STRING, MF_SEPARATOR, MF_CHECKED, MF_UNCHECKED, MF_POPUP = 0x0, 0x800, 0x8, 0x0, 0x10
 TPM_RIGHTBUTTON, TPM_RETURNCMD, TPM_NONOTIFY = 0x0002, 0x0100, 0x0080
 IMAGE_ICON = 1
-LR_LOADFROMFILE, LR_DEFAULTSIZE = 0x10, 0x40
+LR_LOADFROMFILE = 0x10
 IDI_APPLICATION = 32512
 
 LRESULT = ctypes.c_ssize_t
@@ -130,6 +137,10 @@ user32.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
 user32.PostMessageW.restype = wt.BOOL
 user32.RegisterWindowMessageW.argtypes = [wt.LPCWSTR]
 user32.RegisterWindowMessageW.restype = wt.UINT
+user32.SetTimer.argtypes = [wt.HWND, ctypes.c_size_t, wt.UINT, c_void_p]
+user32.SetTimer.restype = ctypes.c_size_t
+user32.KillTimer.argtypes = [wt.HWND, ctypes.c_size_t]
+user32.DestroyIcon.argtypes = [wt.HICON]
 user32.LoadImageW.argtypes = [wt.HINSTANCE, wt.LPCWSTR, wt.UINT, c_int, c_int, wt.UINT]
 user32.LoadImageW.restype = wt.HANDLE
 user32.LoadIconW.argtypes = [wt.HINSTANCE, wt.LPCWSTR]
@@ -172,8 +183,12 @@ class Tray:
         self._wndproc = None
         self._hwnd = None
         self._hicon = None
+        self._icons = {}
+        self._status = "idle"
+        self._requested = "idle"
+        self._frame = 0
         self._taskbar_created = 0
-        self._tip = "随行翻译气泡"
+        self._tip = "随行翻译气泡 · 运行中"
         self.hotkeys_enabled = bool(hotkeys_enabled)
         self._hotkeys = []            # 已成功注册的热键 id
         self.hotkey_errors = []       # 注册失败的热键说明（供主程序提示）
@@ -228,6 +243,12 @@ class Tray:
                 self._delete_icon()
                 user32.DestroyWindow(self._hwnd)
                 self._hwnd = None
+            for icon in self._icons.values():
+                user32.DestroyIcon(icon)
+            self._icons.clear()
+            self._hicon = None
+            self._requested = self._status = "idle"
+            self._tip = "随行翻译气泡 · 运行中"
             if registered:
                 # 避免同进程重启托盘时复用上一次的窗口回调。
                 user32.UnregisterClassW(wc.lpszClassName, hinst)
@@ -277,6 +298,23 @@ class Tray:
             EFFECTIVE_LABELS.clear()
 
     def _on_message(self, hwnd, msg, wparam, lparam):
+        if msg == STATUS_MSG:
+            if self._status == self._requested:
+                return 0
+            if self._status == "busy":
+                user32.KillTimer(hwnd, ICON_TIMER)
+            self._status = self._requested
+            self._frame = 0
+            if self._status == "busy":
+                user32.SetTimer(hwnd, ICON_TIMER, 100, None)
+            self._tip = "随行翻译气泡 · " + STATUS_LABELS[self._status]
+            self._refresh_icon(NIF_ICON | NIF_TIP)
+            return 0
+        if msg == WM_TIMER and wparam == ICON_TIMER:
+            if self._status == "busy":
+                self._frame = (self._frame + 1) % FRAME_COUNT
+                self._refresh_icon(NIF_ICON)
+            return 0
         if msg == WM_HOTKEY:
             entry = HOTKEYS.get(int(wparam))
             if entry and int(wparam) in getattr(self, "_hotkeys", HOTKEYS):
@@ -304,12 +342,39 @@ class Tray:
         return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
     # -------------------------------------------------------------- 图标 ----
+    def loaded_icons(self):
+        """返回已成功创建的图标名快照，用于打包自检。"""
+        return {key[0] for key in self._icons.copy()}
+
+    def set_status(self, status):
+        """主线程仅提交状态变化。图标与定时器均由托盘线程拥有。"""
+        if self._hwnd and self._requested != status:
+            self._requested = status
+            if not user32.PostMessageW(self._hwnd, STATUS_MSG, 0, 0):
+                self._requested = self._status
+
+    def _refresh_icon(self, flags):
+        self._hicon = None
+        if self._hwnd and not shell32.Shell_NotifyIconW(NIM_MODIFY, byref(self._nid(flags))):
+            log.debug("托盘刷新失败：%s", self._status)
+
     def _load_icon(self):
         if self._hicon:
             return self._hicon
         if self._icon_path:
-            self._hicon = user32.LoadImageW(
-                None, self._icon_path, IMAGE_ICON, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE)
+            base = Path(self._icon_path)
+            name = f"busy-{self._frame:02d}" if self._status == "busy" else self._status
+            path = base if name == "idle" else base.parent / "assets" / "tray" / (name + ".ico")
+            # SM_CXSMICON：按系统托盘的小图标尺寸请求，避免从 32 px 二次缩放。
+            side = user32.GetSystemMetrics(49) or 16
+            key = (name, side)
+            if key not in self._icons:
+                handle = user32.LoadImageW(None, str(path), IMAGE_ICON, side, side, LR_LOADFROMFILE)
+                if handle:
+                    self._icons[key] = handle
+                elif name != "idle":
+                    log.warning("无法读取托盘图标 %s", name)
+            self._hicon = self._icons.get(key) or self._icons.get(("idle", side))
         if not self._hicon:
             self._hicon = user32.LoadIconW(None, ctypes.cast(IDI_APPLICATION, wt.LPCWSTR))
         return self._hicon
@@ -321,7 +386,8 @@ class Tray:
         nid.uID = 1
         nid.uFlags = flags
         nid.uCallbackMessage = TRAY_MSG
-        nid.hIcon = self._load_icon()
+        if flags & NIF_ICON:
+            nid.hIcon = self._load_icon()
         nid.szTip = self._tip[:127]
         return nid
 
@@ -333,11 +399,6 @@ class Tray:
     def _delete_icon(self):
         if self._hwnd:
             shell32.Shell_NotifyIconW(NIM_DELETE, byref(self._nid(0)))
-
-    def set_tip(self, text):
-        self._tip = text
-        if self._hwnd:
-            shell32.Shell_NotifyIconW(NIM_MODIFY, byref(self._nid(NIF_TIP)))
 
     def balloon(self, title, message):
         if not self._hwnd:
@@ -373,6 +434,7 @@ class Tray:
             return "（%s）" % label if label else "（快捷键未生效）"
 
         item(hmenu, CMD_TOGGLE, ("恢复翻译" if st.get("paused") else "暂停翻译") + hk(1))
+        item(hmenu, CMD_FLOAT, "显示桌面悬浮开关", st.get("show_float", True))
         item(hmenu, CMD_TRANSLATE_CLIP, "翻译剪贴板/选中文字" + hk(3))
         item(hmenu, CMD_CAPTURE_REGION, "框选截图翻译" + hk(4))
         item(hmenu, CMD_HISTORY, "翻译历史与生词本…")

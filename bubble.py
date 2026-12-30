@@ -9,14 +9,15 @@ from functools import lru_cache
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 import winapi
+from sea_salt import logo, BLUE, SEA
 
 log = logging.getLogger("transbubble")
 
-MINT = (0, 126, 120)
+MINT = (3, 110, 133)
 SUN = (255, 135, 91)
 INK = (16, 45, 64)
 GRAY = (80, 105, 118)
-LIGHT = (205, 226, 225)
+LIGHT = (206, 228, 233)
 RED = (207, 34, 46)
 
 MAX_CARD_W = 430          # 段落气泡默认最大宽度（96 dpi 下的像素）
@@ -261,8 +262,8 @@ def _card_bg(width, height, margin, dpi, theme=None, tail=0):
     s = dpi / 96
     light = theme == 'light'
     size = (width + 2 * margin, height + 2 * margin)
-    edge = '#85CCC5' if light else '#288597'
-    top, bottom = ('#FFFFFF', '#E7F8F6') if light else ('#183949', '#102633')
+    edge = '#7ACBDC' if light else '#288597'
+    top, bottom = ('#FFFFFF', '#E2F7F6') if light else ('#183949', '#102633')
 
     def outline(d, k):
         m, w, h, u = margin*k, width*k, height*k, s*k
@@ -378,19 +379,6 @@ def render_dot(dpi):
     return _supersampled((2 * r + 2 * m, 2 * r + 2 * m), 4, draw), m
 
 
-@lru_cache(maxsize=24)
-def _bubble_mark(size, accent):
-    """与主页相同的气泡和状态点。"""
-    def draw(d, k):
-        unit = size * k / 20
-        def coords(*values):
-            return tuple(round(v * unit) for v in values)
-        d.rounded_rectangle(coords(1, 3, 16, 15), radius=round(4*unit), fill=accent)
-        d.polygon(coords(4, 13, 4, 19, 11, 13), fill=accent)
-        d.ellipse(coords(13, 0, 19, 6), fill=SUN)
-    return _supersampled((size, size), 4, draw)
-
-
 def _motion_age(state, now):
     """连续流式输出只触发一次完成动效，按时间计算动画以免慢帧堆积。"""
     age = max(0., now - state['born'])
@@ -457,7 +445,7 @@ def _pearls(img, width, margin, s, age, result_age, loading):
     img.alpha_composite(_corner_cluster(round(96*s), frame%32), (margin+width-round(24*s),0))
 
     if loading:
-        for i, color in enumerate(('#008D86', '#3ABFB2', '#FF9362')):
+        for i, color in enumerate((BLUE, SEA, '#FF9362')):
             wave = (.5+.5*math.cos(age*math.tau/1.08 - i*1.22))**2
             pearl((26+i*19)*s, (32-11*wave)*s, 6+3*wave, color)
     if result_age is None or result_age >= 1.4:
@@ -548,7 +536,7 @@ def render_card(text, original, status, error, font_px, max_h, dpi, theme=None, 
                 'body': default if loading else (status.removesuffix(' · 截图识别') or default)}
     caption = captions.get(hover, default)
     mark = round(16*s)
-    img.alpha_composite(_bubble_mark(mark, colors['accent']), (x, mid-mark//2))
+    img.alpha_composite(logo(mark,theme == 'dark'), (x, mid-mark//2))
     tx = x + mark + round(5*s)
     d.text((tx, mid), get_measure(meta).fit(caption, right-tx), font=meta, anchor='lm',
            fill=colors['accent'] if hover else colors['muted'])
@@ -627,7 +615,7 @@ def render_word_card(word, text, status, error, font_px, max_h, dpi, theme=None,
     d = ImageDraw.Draw(img)
     x0 = margin + pad
     y = margin + pad
-    img.alpha_composite(_bubble_mark(mark, colors["accent"]), (margin + width - pad - mark,
+    img.alpha_composite(logo(mark,theme == 'dark'), (margin + width - pad - mark,
                                                           y + (word_h - mark) // 2))
     d.text((x0, y + word_h // 2), word, font=f_word, anchor="lm", fill=colors["text"])
     y += word_h
@@ -677,6 +665,7 @@ class Bubble:
         self._copy_src.win.bind("<Button-1>", lambda e: on_copy_original() if on_copy_original else None)
         self._retry.win.bind("<Button-1>", lambda e: on_retry() if on_retry else None)
         self._alt.win.bind("<Button-1>", lambda e: on_alt() if on_alt else None)
+        self.floating = None
         self._state = None
         self.visible = False
         self._wstate = None
@@ -783,7 +772,8 @@ class Bubble:
 
     def over_own_ui(self, x, y):
         """读译文或移向工具栏时保持气泡，透明阴影仍允许下面的段落触发。"""
-        return self._hover_target(x, y) is not None
+        floating = getattr(self, 'floating', None)
+        return (floating is not None and floating.contains(x, y)) or self._hover_target(x, y) is not None
 
     # -- 单词解释气泡 --
     def _word_pos(self, st, w, h, side):
@@ -932,6 +922,11 @@ class Bubble:
     def capture_excludes(self):
         """截图识别时要忽略的矩形（气泡和按钮所在的位置）。"""
         rects = []
+        floating = getattr(self, 'floating', None)
+        if floating is not None:
+            for layer in (floating.button, floating.hint):
+                if layer.visible:
+                    rects.append(layer.rect)
         if self.visible:
             for w in (self._card, self._btn, self._copy, self._copy_src, self._retry, self._alt):
                 rects.append(w.rect)
@@ -941,6 +936,9 @@ class Bubble:
 
     def destroy(self):
         self._destroyed = True
+        if getattr(self, 'floating', None) is not None:
+            self.floating.destroy()
+            self.floating = None
         for w in (self._card, self._hl, self._btn, self._copy, self._copy_src, self._retry,
                   self._alt, self._dot, self._word):
             w.destroy()

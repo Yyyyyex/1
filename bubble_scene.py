@@ -8,7 +8,7 @@ from PIL import Image, ImageDraw, ImageTk
 
 from ui_kit import MINT, speech_art
 
-# 插画坐标系为 420 × 160，运动路径绕开两块语言示例和鼠标图案。
+# 插画坐标系为 420 × 160，运动路径绕开两块语言示例。
 # 横坐标、起始高度、结束高度、半径、周期、相位、颜色
 TRACKS = (
     (15, 145, 18, 8, 4.2, .39, 'mint'),
@@ -19,6 +19,8 @@ TRACKS = (
     (373, 147, 18, 13, 5.1, .49, 'mint'),
     (396, 142, 18, 6, 3.7, .21, 'amber'),
     (404, 129, 14, 5, 4.6, .77, 'sky'),
+    (105, 86, 109, 4, 2.8, .12, 'sky'),
+    (105, 86, 109, 5, 2.8, .62, 'mint'),
 )
 COLORS = {
     'mint': ('#38BDAD','#8CE7DB'),
@@ -30,8 +32,13 @@ COLORS = {
 def position(track, elapsed):
     x, start, end, radius, period, phase, color = track
     t = (phase + elapsed/period) % 1
-    x += min(radius*.6, 6) * math.sin(math.tau*t + phase*8)
     y = start + (end-start)*t
+    if end > start:
+        # 两颗小泡沿弧线从原文下缘滑向译文左侧。
+        x += 40*t
+        y += 6*math.sin(math.pi*t)
+    else:
+        x += min(radius*.6, 6) * math.sin(math.tau*t + phase*8)
     # 平滑长出，到顶端时收小消失。
     scale = min(1., t*7, (1-t)*6)
     scale = scale*scale*(3-2*scale)

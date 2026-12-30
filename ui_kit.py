@@ -1,11 +1,10 @@
 """主页与偏好设置共用的颜色、品牌图形和控件。"""
 import tkinter as tk
-from PIL import Image, ImageDraw, ImageTk
+from PIL import Image, ImageDraw, ImageTk, ImageColor
+
+from sea_salt import BLUE, SEA, INK, TEAL, MUTED, PAGE, WHITE, MINT, LINE, CORAL, logo
 
 FONT = 'Microsoft YaHei UI'
-INK, TEAL, MUTED = '#102D40', '#007E78', '#516C79'
-PAGE, WHITE, MINT = '#F3F7F8', '#FFFFFF', '#E2F6F2'
-LINE, CORAL = '#D6E4E6', '#FF875B'
 
 
 class Artwork:
@@ -17,6 +16,14 @@ class Artwork:
     def rect(self, x, y, w, h, r, color, outline=None):
         self.d.rounded_rectangle((3*x, 3*y, 3*(x+w)-1, 3*(y+h)-1), 3*r,
                                  color, outline, width=3)
+
+    def ocean_fill(self, x, y, w, h, r):
+        # 深色蓝绿渐变保证白色文字清晰，保持原有圆角和控件尺寸。
+        mask = Image.new("L", (w*3,h*3))
+        ImageDraw.Draw(mask).rounded_rectangle((0,0,w*3-1,h*3-1),3*r,fill=255)
+        bar = Image.new("RGB",(2,1))
+        bar.putdata([ImageColor.getrgb("#0576A0"), ImageColor.getrgb("#00806F")])
+        self.im.paste(bar.resize(mask.size, Image.Resampling.BILINEAR),(x*3,y*3),mask)
 
     def line(self, color, *points, width=2):
         self.d.line([v*3 for v in points], color, width=width*3, joint='curve')
@@ -31,17 +38,10 @@ class Artwork:
 
 def brand(parent, px=int):
     """两窗口使用相同的 64px 顶栏标志和字标。"""
-    a = Artwork(76, 64, WHITE)
-    a.rect(32, 15, 35, 30, 10, TEAL)
-    a.shape(TEAL, 39, 40, 39, 50, 51, 42)
-    a.rect(40, 25, 19, 3, 1, WHITE)
-    a.rect(40, 32, 12, 3, 1, WHITE)
-    a.rect(59, 11, 12, 12, 6, WHITE)
-    a.rect(61, 13, 8, 8, 4, CORAL)
     mark = tk.Label(parent, bg=WHITE, bd=0, padx=0, pady=0)
-    mark.photo = a.photo(px, parent)
+    mark.photo = ImageTk.PhotoImage(logo(px(44)), master=parent)
     mark.configure(image=mark.photo)
-    mark.place(x=0, y=0)
+    mark.place(x=px(28), y=px(10))
     tk.Label(parent, text='TransBubble', font=(FONT,-px(21),'bold'), anchor='w',
              bg=WHITE, fg=INK, bd=0, padx=0, pady=0).place(
                  x=px(78), y=px(13), width=px(201), height=px(38))
@@ -52,18 +52,14 @@ def speech_art():
     a = Artwork(820, 252, MINT)
     for x in range(400, 822, 16):
         for y in range(78, 248, 16):
-            a.rect(x, y, 2, 2, 1, '#AFDCD6')
+            a.rect(x, y, 2, 2, 1, '#A4DBE3')
     for x, y, w, color in [(462, 91, 190, WHITE), (552, 150, 196, TEAL)]:
-        a.rect(x, y+5, w, 54, 18, '#BDE5DF')
+        a.rect(x, y+5, w, 54, 18, '#B2E9E3')
         a.rect(x, y, w, 54, 18, color)
     a.shape(WHITE, 481, 138, 481, 155, 500, 138)
     a.shape(TEAL, 706, 200, 728, 214, 728, 192)
-    for x,y,r,color in [(708,111,12,CORAL),(730,98,6,TEAL),(435,157,7,TEAL)]:
+    for x,y,r,color in [(708,111,12,CORAL),(730,98,6,BLUE),(435,157,7,SEA)]:
         a.shape(color, x,y-r, x+3,y-3, x+r,y, x+3,y+3, x,y+r, x-3,y+3, x-r,y, x-3,y-3)
-    cursor = (515,131, 527,170, 534,159, 545,173, 553,167, 541,153, 555,150, 515,131)
-    a.line(WHITE, *cursor, width=6)
-    a.shape(CORAL, *cursor)
-    a.line(INK, *cursor)
     return a.im.crop((400*3, 66*3, 820*3, 226*3))
 
 
@@ -72,7 +68,10 @@ def rounded_button(button, w, h, bg, fill, hover, fg, size=14, bold=True,
     """给 Tk 按钮添加圆角背景，保留键盘、禁用态和 command 行为。"""
     def image(color):
         tile = Artwork(w,h,bg)
-        tile.rect(0,0,w,h,min(12,h//2),color,outline)
+        if color == TEAL and fg == WHITE:
+            tile.ocean_fill(0,0,w,h,min(12,h//2))
+        else:
+            tile.rect(0,0,w,h,min(12,h//2),color,outline)
         return tile.photo(px, button)
     button.tiles = image(fill), image(hover)
     button.configure(image=button.tiles[0], compound='center', fg=fg, bg=bg,

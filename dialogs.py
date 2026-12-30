@@ -599,7 +599,7 @@ class SettingsDialog:
         outer.bind('<Configure>', (lambda e: self._scroll_canvas.configure(scrollregion=self._scroll_canvas.bbox('all'))))
         self._scroll_canvas.bind('<Configure>', (lambda e: self._scroll_canvas.itemconfigure(self._outer_window, width=e.width)))
         if first_run:
-            tk.Label(outer, text='首次使用请填写接口地址和 API Key，获取模型列表后选择主用模型并测试连接。', fg='#007E78', wraplength=520, anchor='w', justify='left').pack(fill='x', pady=(0, PAD))
+            tk.Label(outer, text='首次使用请填写接口地址和 API Key，获取模型列表后选择主用模型并测试连接。', fg=TEAL, wraplength=520, anchor='w', justify='left').pack(fill='x', pady=(0, PAD))
             tk.Label(outer, text='译文请求会发送给所选服务商。请在「隐私与排除」中添加需要跳过的程序或窗口。', fg='#667085', anchor='w', justify='left', wraplength=520).pack(fill='x', pady=(0, PAD))
         elif self.settings.key_error:
             tk.Label(outer, text='保存的密钥解不开了（可能是换了 Windows 用户），请重新填写。', fg='#b42318', anchor='w', justify='left').pack(fill='x', pady=(0, PAD))
@@ -708,6 +708,7 @@ class SettingsDialog:
         self.v_lang = tk.StringVar(value=s['target_lang'])
         self.v_font = tk.IntVar(value=s['font_size'])
         self.v_original = tk.BooleanVar(value=s['show_original'])
+        self.v_float = tk.BooleanVar(value=s.get('show_float', True))
         self.v_dot = tk.BooleanVar(value=s['show_dot'])
         self.v_theme = tk.StringVar(value='深色' if s.get('theme') == 'dark' else '浅色')
         fam = s.get('font_family', '微软雅黑')
@@ -735,6 +736,11 @@ class SettingsDialog:
         f.grid(row=10, column=0, columnspan=3, sticky='w', pady=(PAD, 0))
         tk.Checkbutton(f, text='气泡中显示原文', variable=self.v_original).pack(side='left')
         tk.Checkbutton(f, text='随行小圆点（悬停查看单词解释）', variable=self.v_dot).pack(side='left', padx=(PAD, 0))
+        row = tk.Frame(box)
+        row.grid(row=11, column=0, columnspan=3, sticky='w', pady=(PAD, 0))
+        tk.Checkbutton(row, text='桌面悬浮开关', variable=self.v_float).pack(side='left')
+        tk.Label(row, text='单击暂停或恢复，拖动调整位置。5 分钟未点击后自动半隐藏。',
+                 fg='#666', justify='left').pack(side='left', padx=(PAD,0))
         self.v_source.trace_add('write', lambda *_: self._update_lang_error())
         self.v_lang.trace_add('write', lambda *_: self._update_lang_error())
         self._update_lang_error()
@@ -1374,6 +1380,7 @@ class SettingsDialog:
             'font_family': self.v_font_family.get().strip() if self.v_font_family.get().strip() in FONT_FAMILIES else '微软雅黑',
             'bubble_width': width,
             'bubble_side': side,
+            'show_float': bool(self.v_float.get()),
             'history_enabled': bool(self.v_history.get()),
             'daily_limit_chars': daily_limit,
             'price_per_million_chars': price,
@@ -1553,7 +1560,7 @@ class HomeDialog:
         if self.on_toggle:
             self.b_pause.configure(text='暂停翻译' if enabled else '恢复翻译')
         self.l_state.configure(text='●  自动翻译已开启' if enabled else '●  自动翻译已暂停',
-                               fg='#007E78' if enabled else '#B34A22')
+                               fg=TEAL if enabled else '#B34A22')
 
     def _translate(self, action):
         if self._closed or not self.on_translate:
@@ -1578,7 +1585,7 @@ class HomeDialog:
         example = ('English' if target != 'English' else '简体中文') if auto else source
         self.example_source.config(text=HELLO.get(example, example))
         self.example_target.config(text=HELLO.get(target, target))
-        self.swap.config(text='→' if auto else '⇄', fg='#6A898F' if auto else '#007E78',
+        self.swap.config(text='→' if auto else '⇄', fg='#6A898F' if auto else TEAL,
                          cursor='arrow' if auto else 'hand2', takefocus=not auto)
         if source == target:
             self.l_error.config(text='原文语言和译文语言不能相同，请换一个。')
@@ -1610,7 +1617,7 @@ class HomeDialog:
             if len(model) > 24:
                 model = model[:23] + '…'
             text = '翻译服务已配置' + ('  ·  ' + model if model else '')
-            color = '#007E78'
+            color = TEAL
         else:
             text = '尚未配置翻译服务，请先设置接口和模型'
             color = '#B34A22'

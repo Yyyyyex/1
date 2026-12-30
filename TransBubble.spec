@@ -7,7 +7,8 @@ a = Analysis(
     pathex=[],
     binaries=[],
     # 气泡图标：运行时用 resource_path("bubble.ico") 读取
-    datas=[('bubble.ico', '.')],
+    datas=[('bubble.ico', '.'), ('assets/dark.ico', 'assets'),
+           ('assets/tray/*.ico', 'assets/tray')],
     # winsdk 的 WinRT 子模块是运行时按需 import 的，PyInstaller 静态分析看不到
     hiddenimports=['winsdk.windows.media.ocr', 'winsdk.windows.globalization',
                    'winsdk.windows.graphics.imaging', 'winsdk.windows.security.cryptography'],

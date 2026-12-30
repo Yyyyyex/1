@@ -341,9 +341,9 @@ def foreground_info():
 
 
 # ---------------------------------------------------------------- 显示器 ----
-def monitor_at(x, y):
+def monitor_at(x, y, *, work_area=False):
     """返回 (left, top, right, bottom, dpi)。"""
-    hmon = user32.MonitorFromPoint(wt.POINT(x, y), 0)
+    hmon = user32.MonitorFromPoint(wt.POINT(x, y), 2 if work_area else 0)
     info = MONITORINFO()
     info.cbSize = ctypes.sizeof(MONITORINFO)
     if not user32.GetMonitorInfoW(hmon, byref(info)):
@@ -354,7 +354,7 @@ def monitor_at(x, y):
         shcore.GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, byref(dpi_x), byref(dpi_y))
     except Exception:
         pass
-    r = info.rcMonitor
+    r = info.rcWork if work_area else info.rcMonitor
     return r.left, r.top, r.right, r.bottom, dpi_x.value or 96
 
 

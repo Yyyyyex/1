@@ -3,3 +3,5 @@
 # 然后：powershell -ExecutionPolicy Bypass -File build.ps1
 
 pyinstaller>=6.0,<7         # 验证过 6.22.3；7.x 的 spec/钩子行为可能变，先锁在 6.x
+
+resvg-py>=0.6,<1          # 仅构建多尺寸图标时使用
